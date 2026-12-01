@@ -90,10 +90,12 @@ public class PhoneManagerPlugin extends Plugin {
     private static final String KEY_SAF_TREES = "saf_tree_uris";
     private static final String KEY_SAF_FILES = "saf_file_uris";
     private static final String INDEX_CACHE_FILE = "movibe_file_index_v1.json";
-    private static final int INDEX_CACHE_VERSION = 2;
-    private static final long DUPLICATE_MAX_FILE_BYTES = 350L * 1024L * 1024L;
-    private static final int MAX_DIRECT_SCAN_FILES = 25000;
-    private static final int MAX_DIRECT_SCAN_DEPTH = 10;
+    private static final int INDEX_CACHE_VERSION = 3;
+    private static final long DUPLICATE_MIN_FILE_BYTES = 1024L;
+    private static final long DUPLICATE_MAX_FILE_BYTES = 150L * 1024L * 1024L;
+    private static final int MAX_DIRECT_SCAN_FILES = 15000;
+    private static final int MAX_DIRECT_SCAN_DEPTH = 4;
+    private static final long STAGE3_SCAN_BUDGET_MS = 12000L;
 
     private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService opExecutor = Executors.newFixedThreadPool(3);
@@ -176,7 +178,7 @@ public class PhoneManagerPlugin extends Plugin {
 
                 String label = treeUri.getLastPathSegment() != null ? treeUri.getLastPathSegment() : "Folder";
                 saveSafTreeUri(treeUri.toString(), label);
-                invalidateFileIndex(true);
+                // Keep existing disk index; incremental sync picks up newly linked SAF folder immediately
 
                 JSObject res = new JSObject();
                 res.put("granted", true);
@@ -224,7 +226,7 @@ public class PhoneManagerPlugin extends Plugin {
                     saveSafFileUri(u.toString());
                 }
                 if (!picked.isEmpty()) {
-                    invalidateFileIndex(true);
+                    // Keep existing disk index; incremental sync picks up newly picked SAF files
                 }
 
                 JSObject res = new JSObject();
@@ -243,7 +245,6 @@ public class PhoneManagerPlugin extends Plugin {
                 pendingConsentRetry = null;
 
                 if (result != null && result.getResultCode() == Activity.RESULT_OK && retry != null) {
-                    invalidateFileIndex(true);
                     opExecutor.execute(retry);
                 } else if (saved != null) {
                     JSObject res = new JSObject();
@@ -313,6 +314,11 @@ public class PhoneManagerPlugin extends Plugin {
     protected void handleOnResume() {
         super.handleOnResume();
         emitAllFilesAccessChangeIfNeeded(hasAllFilesAccess());
+        JSObject resumed = new JSObject();
+        resumed.put("granted", hasAllFilesAccess());
+        resumed.put("hasMediaRead", hasStorageReadPermission());
+        resumed.put("resumedAt", System.currentTimeMillis());
+        notifyListeners("appResumed", resumed, true);
     }
 
     private void emitAllFilesAccessChangeIfNeeded(boolean nowGranted) {
@@ -510,15 +516,61 @@ public class PhoneManagerPlugin extends Plugin {
     private boolean shouldSkipScanDirectory(File dir) {
         if (dir == null) return true;
         String name = dir.getName();
-        if (".thumbnails".equalsIgnoreCase(name)) return true;
+        if (name == null || name.isEmpty()) return true;
+        // Skip hidden dot folders (.thumbnails, .trash, .shared, .links, .thumbs, .git, etc.)
+        if (name.startsWith(".")) return true;
         String norm = dir.getAbsolutePath().replace('\\', '/').toLowerCase(Locale.US);
-        // Never scan app-private data/obb directories or protected WhatsApp database/backup stores
+        // Never scan app-private data/obb, protected WhatsApp stores, caches, or stickers
         if (norm.endsWith("/android/data") || norm.contains("/android/data/")) return true;
         if (norm.endsWith("/android/obb") || norm.contains("/android/obb/")) return true;
         if (norm.endsWith("/whatsapp/databases") || norm.contains("/whatsapp/databases/")) return true;
         if (norm.endsWith("/whatsapp business/databases") || norm.contains("/whatsapp business/databases/")) return true;
         if (norm.endsWith("/whatsapp/backups") || norm.contains("/whatsapp/backups/")) return true;
         if (norm.endsWith("/whatsapp business/backups") || norm.contains("/whatsapp business/backups/")) return true;
+        if (norm.contains("/whatsapp/cache") || norm.contains("/whatsapp business/cache")) return true;
+        if (norm.contains("/whatsapp/temp") || norm.contains("/whatsapp business/temp")) return true;
+        if (norm.contains("/whatsapp stickers") || norm.contains("/whatsapp business stickers")) return true;
+        if (norm.contains("/stickerthumbs") || norm.contains("/stickers")) return true;
+        if (norm.contains("/avatars") || norm.contains("/wallpaper")) return true;
+        if (norm.endsWith("/node_modules") || norm.contains("/node_modules/")) return true;
+        if (norm.endsWith("/lost.dir") || norm.contains("/lost.dir/")) return true;
+        if (norm.endsWith("/cache") || norm.contains("/cache/")) return true;
+        if (norm.endsWith("/logs") || norm.contains("/logs/") || norm.endsWith("/log") || norm.contains("/log/")) return true;
+        if (norm.endsWith("/tmp") || norm.contains("/tmp/") || norm.endsWith("/temp") || norm.contains("/temp/")) return true;
+        if (norm.contains("/miui/debug_log") || norm.contains("/miui/gallery/cloud")) return true;
+        if (norm.contains("/tencent/") || norm.contains("/baidu/") || norm.contains("/__pycache__")) return true;
+        return false;
+    }
+
+    private boolean isWhatsAppJunkFile(String name, String path, long size) {
+        String lowerName = name != null ? name.toLowerCase(Locale.US) : "";
+        String lowerPath = path != null ? path.replace('\\', '/').toLowerCase(Locale.US) : "";
+        if (lowerName.isEmpty() || lowerName.startsWith(".") || ".nomedia".equals(lowerName)) return true;
+        if (lowerName.startsWith("msgstore") || lowerName.contains(".crypt")) return true;
+        if (lowerPath.contains("/.shared") || lowerPath.contains("/.links") || lowerPath.contains("/.thumbs")
+            || lowerPath.contains("/sticker") || lowerPath.contains("/databases") || lowerPath.contains("/backups")
+            || lowerPath.contains("/cache/")) {
+            return true;
+        }
+        int dot = lowerName.lastIndexOf('.');
+        if (dot < 0 || dot == lowerName.length() - 1) {
+            // Extensionless hashed WhatsApp internal cache tokens (e.g., qonRooVuDPfRb...)
+            return true;
+        }
+        if (size > 0L && size < 128L) {
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isGeneralJunkFile(String name, String path, long size) {
+        if (isRestrictedScanPath(path)) return true;
+        String lowerName = name != null ? name.toLowerCase(Locale.US) : "";
+        if (lowerName.isEmpty() || ".nomedia".equals(lowerName) || lowerName.startsWith(".pending-")) return true;
+        String lowerPath = path != null ? path.replace('\\', '/').toLowerCase(Locale.US) : "";
+        if (lowerPath.contains("whatsapp")) {
+            return isWhatsAppJunkFile(name, path, size);
+        }
         return false;
     }
 
@@ -623,13 +675,84 @@ public class PhoneManagerPlugin extends Plugin {
         return new long[] { totalBytes, availableBytes, usedBytes };
     }
 
+    private void pruneDeletedRecordsFromCache(Set<String> removedUris, Set<String> removedPaths) {
+        if ((removedUris == null || removedUris.isEmpty()) && (removedPaths == null || removedPaths.isEmpty())) {
+            return;
+        }
+        synchronized (indexBuildLock) {
+            FileIndexSnapshot snap = cachedIndex;
+            if (snap == null) {
+                snap = loadIndexFromDisk(getContext(), hasAllFilesAccess(), hasStorageReadPermission());
+            }
+            if (snap == null || snap.allRecords.isEmpty()) return;
+
+            List<String> dirPrefixes = new ArrayList<>();
+            if (removedPaths != null) {
+                for (String p : removedPaths) {
+                    if (p != null && !p.isEmpty()) {
+                        String norm = p.replace('\\', '/');
+                        dirPrefixes.add(norm.endsWith("/") ? norm : norm + "/");
+                    }
+                }
+            }
+
+            List<FileScanRecord> kept = new ArrayList<>(snap.allRecords.size());
+            boolean changed = false;
+            for (FileScanRecord rec : snap.allRecords) {
+                boolean remove = false;
+                if (removedUris != null && rec.uri != null && removedUris.contains(rec.uri)) {
+                    remove = true;
+                }
+                if (!remove && removedPaths != null && rec.path != null && !rec.path.isEmpty()) {
+                    String recNorm = rec.path.replace('\\', '/');
+                    if (removedPaths.contains(rec.path) || removedPaths.contains(recNorm)) {
+                        remove = true;
+                    } else {
+                        for (String prefix : dirPrefixes) {
+                            if (recNorm.startsWith(prefix)) {
+                                remove = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (remove) {
+                    changed = true;
+                } else {
+                    kept.add(rec);
+                }
+            }
+            if (changed) {
+                long[] liveStats = computeLiveStorageBytes(getContext());
+                snap.totalBytes = liveStats[0];
+                snap.availableBytes = liveStats[1];
+                snap.usedBytes = liveStats[2];
+                populateSnapshotBuckets(snap, kept);
+                snap.indexedAtMs = System.currentTimeMillis();
+                snap.duplicatesComputed = false;
+                snap.duplicateGroups.clear();
+                snap.duplicateWastedBytes = 0L;
+                cachedIndex = snap;
+                saveIndexToDisk(getContext(), snap);
+            }
+        }
+    }
+
     private FileIndexSnapshot getOrBuildFileIndex(boolean forceRefresh) {
+        return getOrBuildFileIndexMode(forceRefresh ? "full" : "cached");
+    }
+
+    private FileIndexSnapshot getOrBuildFileIndexMode(String mode) {
         boolean nowAllFiles = hasAllFilesAccess();
         boolean nowMediaRead = hasStorageReadPermission();
         Context ctx = getContext();
+        String safeMode = mode != null ? mode.trim().toLowerCase(Locale.US) : "cached";
+        if (!"full".equals(safeMode) && !"incremental".equals(safeMode)) {
+            safeMode = "cached";
+        }
 
         FileIndexSnapshot fast = cachedIndex;
-        if (!forceRefresh && fast != null && fast.allFilesGranted == nowAllFiles && fast.hasMediaRead == nowMediaRead) {
+        if ("cached".equals(safeMode) && fast != null && fast.allFilesGranted == nowAllFiles && fast.hasMediaRead == nowMediaRead) {
             long[] liveStats = computeLiveStorageBytes(ctx);
             fast.totalBytes = liveStats[0];
             fast.availableBytes = liveStats[1];
@@ -639,26 +762,27 @@ public class PhoneManagerPlugin extends Plugin {
         }
 
         synchronized (indexBuildLock) {
-            FileIndexSnapshot recheck = cachedIndex;
-            if (!forceRefresh && recheck != null && recheck.allFilesGranted == nowAllFiles && recheck.hasMediaRead == nowMediaRead) {
-                long[] liveStats = computeLiveStorageBytes(ctx);
-                recheck.totalBytes = liveStats[0];
-                recheck.availableBytes = liveStats[1];
-                recheck.usedBytes = liveStats[2];
-                recheck.fromCache = true;
-                return recheck;
+            FileIndexSnapshot base = cachedIndex;
+            if (base != null && (base.allFilesGranted != nowAllFiles || base.hasMediaRead != nowMediaRead)) {
+                base = null;
             }
-
-            if (!forceRefresh) {
-                FileIndexSnapshot disk = loadIndexFromDisk(ctx, nowAllFiles, nowMediaRead);
-                if (disk != null) {
+            if (!"full".equals(safeMode)) {
+                if (base == null) {
+                    base = loadIndexFromDisk(ctx, nowAllFiles, nowMediaRead);
+                    if (base != null) {
+                        cachedIndex = base;
+                    }
+                }
+                if ("cached".equals(safeMode) && base != null) {
                     long[] liveStats = computeLiveStorageBytes(ctx);
-                    disk.totalBytes = liveStats[0];
-                    disk.availableBytes = liveStats[1];
-                    disk.usedBytes = liveStats[2];
-                    disk.fromCache = true;
-                    cachedIndex = disk;
-                    return disk;
+                    base.totalBytes = liveStats[0];
+                    base.availableBytes = liveStats[1];
+                    base.usedBytes = liveStats[2];
+                    base.fromCache = true;
+                    return base;
+                }
+                if ("incremental".equals(safeMode) && base != null) {
+                    return refreshIndexIncremental(ctx, base);
                 }
             }
 
@@ -670,6 +794,191 @@ public class PhoneManagerPlugin extends Plugin {
             saveIndexToDisk(ctx, built);
             return built;
         }
+    }
+
+    private boolean isIndexCatalogChanged(List<FileScanRecord> oldList, List<FileScanRecord> newList) {
+        if (oldList.size() != newList.size()) return true;
+        long oldSizeSum = 0L;
+        long oldHashSum = 0L;
+        for (FileScanRecord r : oldList) {
+            oldSizeSum += r.size;
+            long h = (r.uri != null ? r.uri.hashCode() : 0) * 31L + r.dateModified;
+            oldHashSum += h;
+        }
+        long newSizeSum = 0L;
+        long newHashSum = 0L;
+        for (FileScanRecord r : newList) {
+            newSizeSum += r.size;
+            long h = (r.uri != null ? r.uri.hashCode() : 0) * 31L + r.dateModified;
+            newHashSum += h;
+        }
+        return oldSizeSum != newSizeSum || oldHashSum != newHashSum;
+    }
+
+    private boolean isShallowRefreshedFilePath(String rawPath, List<String> volumeRoots) {
+        if (rawPath == null || rawPath.isEmpty()) return false;
+        String norm = rawPath.replace('\\', '/').toLowerCase(Locale.US);
+        if (norm.contains("/whatsapp/media/") || norm.contains("/whatsapp business/media/")) {
+            return true;
+        }
+        for (String root : volumeRoots) {
+            if (!norm.startsWith(root + "/")) continue;
+            String rel = norm.substring(root.length() + 1);
+            if (!rel.contains("/")) {
+                // Direct top-level file on volume root
+                return true;
+            }
+            if (rel.startsWith("download/") || rel.startsWith("documents/")) {
+                int slashCount = 0;
+                for (int i = 0; i < rel.length(); i++) {
+                    if (rel.charAt(i) == '/') slashCount++;
+                }
+                if (slashCount <= 3) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private FileIndexSnapshot refreshIndexIncremental(Context ctx, FileIndexSnapshot base) {
+        long startMs = System.currentTimeMillis();
+        ContentResolver resolver = ctx.getContentResolver();
+        List<FileScanRecord> rawList = new ArrayList<>(Math.max(256, base.allRecords.size()));
+        Set<String> seenUris = new HashSet<>();
+        Set<String> seenPaths = new HashSet<>();
+
+        // Stage 1 (~80-150ms): Fast MediaStore SQLite query picks up all newest/edited media & drops deleted items
+        queryMediaStoreCollections(resolver, rawList, seenUris, seenPaths);
+
+        // Stage 2 (~50-100ms): Fast WhatsApp & WhatsApp Business media check
+        collectWhatsAppMediaExplicitly(ctx, rawList, seenPaths, seenUris);
+
+        // Stage 3-light (~40ms): Top-level files, shallow Downloads/Documents, and SAF items
+        List<File> roots = getAccessibleVolumeRoots(ctx);
+        List<String> normRoots = new ArrayList<>(roots.size());
+        for (File volRoot : roots) {
+            normRoots.add(volRoot.getAbsolutePath().replace('\\', '/').toLowerCase(Locale.US));
+            File[] topEntries = volRoot.listFiles();
+            if (topEntries != null) {
+                for (File entry : topEntries) {
+                    if (entry.isFile()) {
+                        String absPath = entry.getAbsolutePath();
+                        if (seenPaths.contains(absPath)) continue;
+                        long sz = entry.length();
+                        String name = entry.getName();
+                        if (sz > 0L && !isGeneralJunkFile(name, absPath, sz) && seenPaths.add(absPath)) {
+                            FileScanRecord rec = new FileScanRecord();
+                            rec.id = "fs-" + absPath.hashCode();
+                            rec.name = name;
+                            rec.uri = Uri.fromFile(entry).toString();
+                            rec.path = absPath;
+                            rec.size = sz;
+                            rec.dateModified = entry.lastModified();
+                            rec.mimeType = guessMimeFromName(name);
+                            rec.category = classifyFileCategory(name, rec.mimeType, absPath.toLowerCase(Locale.US));
+                            rawList.add(rec);
+                            seenUris.add(rec.uri);
+                        }
+                    }
+                }
+            }
+            File dlSub = new File(volRoot, Environment.DIRECTORY_DOWNLOADS);
+            if (dlSub.exists() && dlSub.isDirectory() && dlSub.canRead()) {
+                scanDirFilesRecursive(dlSub, 0, 2, rawList, seenPaths, false);
+            }
+            File docsSub = new File(volRoot, Environment.DIRECTORY_DOCUMENTS);
+            if (docsSub.exists() && docsSub.isDirectory() && docsSub.canRead()) {
+                scanDirFilesRecursive(docsSub, 0, 2, rawList, seenPaths, false);
+            }
+        }
+        for (FileScanRecord r : rawList) {
+            if (r.uri != null) seenUris.add(r.uri);
+        }
+
+        // Persisted SAF trees & picked SAF files
+        JSONArray safArr = getSavedSafTreeUris();
+        for (int i = 0; i < safArr.length(); i++) {
+            JSONObject obj = safArr.optJSONObject(i);
+            if (obj == null) continue;
+            String treeStr = obj.optString("uri", "");
+            if (!treeStr.isEmpty()) {
+                scanSafTreeRecursive(Uri.parse(treeStr), null, 0, 4, rawList, seenUris, seenPaths, false);
+            }
+        }
+        JSONArray safFiles = getSavedSafFileUris();
+        for (int i = 0; i < safFiles.length(); i++) {
+            String fileUriStr = safFiles.optString(i, "");
+            if (fileUriStr.isEmpty() || seenUris.contains(fileUriStr)) continue;
+            Uri fileUri = Uri.parse(fileUriStr);
+            try (Cursor fc = resolver.query(
+                fileUri,
+                new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE },
+                null, null, null
+            )) {
+                if (fc != null && fc.moveToFirst()) {
+                    String name = fc.getString(0);
+                    long sz = fc.isNull(1) ? 0L : fc.getLong(1);
+                    if (name != null && !name.isEmpty()) {
+                        seenUris.add(fileUriStr);
+                        String mime = resolver.getType(fileUri);
+                        if (mime == null || mime.isEmpty()) mime = guessMimeFromName(name);
+                        FileScanRecord rec = new FileScanRecord();
+                        rec.id = "saf-doc-" + fileUriStr.hashCode();
+                        rec.name = name;
+                        rec.uri = fileUriStr;
+                        String decodedUriPath = Uri.decode(fileUriStr);
+                        rec.path = decodedUriPath != null ? decodedUriPath : "Picked Document";
+                        rec.size = Math.max(0L, sz);
+                        rec.dateModified = getSafDocLastModified(resolver, fileUri);
+                        rec.mimeType = mime;
+                        rec.category = classifyFileCategory(name, mime, "documents");
+                        rawList.add(rec);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Preserve all older custom-subfolder files from the one-time full scan without re-walking deep FUSE trees
+        for (FileScanRecord old : base.allRecords) {
+            if (old.uri == null || old.uri.isEmpty() || seenUris.contains(old.uri)) continue;
+            if (old.uri.startsWith("content://")) continue;
+            if (old.path != null && seenPaths.contains(old.path)) continue;
+            if (isShallowRefreshedFilePath(old.path, normRoots)) continue;
+            seenUris.add(old.uri);
+            if (old.path != null && !old.path.isEmpty()) seenPaths.add(old.path);
+            rawList.add(old);
+        }
+
+        Collections.sort(rawList, (a, b) -> Long.compare(b.dateModified, a.dateModified));
+        boolean catalogChanged = isIndexCatalogChanged(base.allRecords, rawList);
+
+        long[] liveStats = computeLiveStorageBytes(ctx);
+        if (!catalogChanged) {
+            base.totalBytes = liveStats[0];
+            base.availableBytes = liveStats[1];
+            base.usedBytes = liveStats[2];
+            base.indexedAtMs = System.currentTimeMillis();
+            base.scanDurationMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            base.fromCache = true;
+            cachedIndex = base;
+            return base;
+        }
+
+        FileIndexSnapshot updated = new FileIndexSnapshot();
+        updated.indexedAtMs = System.currentTimeMillis();
+        updated.allFilesGranted = base.allFilesGranted;
+        updated.hasMediaRead = base.hasMediaRead;
+        updated.totalBytes = liveStats[0];
+        updated.availableBytes = liveStats[1];
+        updated.usedBytes = liveStats[2];
+        populateSnapshotBuckets(updated, rawList);
+        updated.duplicatesComputed = false;
+        updated.scanDurationMs = Math.max(1L, System.currentTimeMillis() - startMs);
+        updated.fromCache = false;
+        cachedIndex = updated;
+        saveIndexToDisk(ctx, updated);
+        return updated;
     }
 
     private Map<String, Long> loadMediaDurationsByPath(ContentResolver resolver, Uri collectionUri) {
@@ -696,6 +1005,145 @@ public class PhoneManagerPlugin extends Plugin {
         return map;
     }
 
+    private void queryMediaStoreCollections(
+        ContentResolver resolver,
+        List<FileScanRecord> rawList,
+        Set<String> seenUris,
+        Set<String> seenPaths
+    ) {
+        List<Uri> collectionList = new ArrayList<>(Arrays.asList(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external")
+        ));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            collectionList.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI);
+        }
+
+        for (int cIdx = 0; cIdx < collectionList.size(); cIdx++) {
+            Uri col = collectionList.get(cIdx);
+            List<String> proj = new ArrayList<>(Arrays.asList(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATA
+            ));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                proj.add(MediaStore.MediaColumns.RELATIVE_PATH);
+            }
+            if (cIdx == 1 || cIdx == 2) {
+                proj.add(MediaStore.MediaColumns.DURATION);
+            }
+            try (Cursor c = resolver.query(
+                col,
+                proj.toArray(new String[0]),
+                MediaStore.MediaColumns.SIZE + " > 0",
+                null,
+                MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+            )) {
+                if (c == null) continue;
+                int idCol = c.getColumnIndex(MediaStore.MediaColumns._ID);
+                int nameCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                int sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
+                int dateCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                int mimeCol = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+                int dataCol = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                int relCol = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) : -1;
+                int durCol = (cIdx == 1 || cIdx == 2) ? c.getColumnIndex(MediaStore.MediaColumns.DURATION) : -1;
+
+                while (c.moveToNext()) {
+                    long id = idCol >= 0 ? c.getLong(idCol) : -1L;
+                    long sz = sizeCol >= 0 ? c.getLong(sizeCol) : 0L;
+                    if (id <= 0 || sz <= 0L) continue;
+                    Uri itemUri = ContentUris.withAppendedId(col, id);
+                    String uriStr = itemUri.toString();
+                    String name = nameCol >= 0 ? c.getString(nameCol) : "";
+                    if (name == null || name.isEmpty()) continue;
+
+                    String dataPath = dataCol >= 0 ? c.getString(dataCol) : "";
+                    String relPath = relCol >= 0 ? c.getString(relCol) : "";
+                    String combinedPath = (dataPath != null && !dataPath.isEmpty()) ? dataPath : (relPath != null ? relPath : "");
+                    if (isRestrictedScanPath(dataPath) || isRestrictedScanPath(relPath) || isGeneralJunkFile(name, combinedPath, sz)) {
+                        continue;
+                    }
+
+                    if (seenUris.contains(uriStr)) continue;
+                    if (dataPath != null && !dataPath.isEmpty() && seenPaths.contains(dataPath)) continue;
+                    seenUris.add(uriStr);
+                    if (dataPath != null && !dataPath.isEmpty()) seenPaths.add(dataPath);
+
+                    String mime = mimeCol >= 0 ? c.getString(mimeCol) : "";
+                    String folderLower = ((relPath != null ? relPath : "") + " " + (dataPath != null ? dataPath : "")).toLowerCase(Locale.US);
+                    String cat = cIdx == 0 ? "images" : cIdx == 1 ? "videos" : cIdx == 2 ? "audio" : classifyFileCategory(name, mime, folderLower);
+
+                    FileScanRecord rec = new FileScanRecord();
+                    rec.id = cIdx + "-" + id;
+                    rec.name = name;
+                    rec.uri = uriStr;
+                    rec.path = combinedPath;
+                    rec.size = sz;
+                    rec.dateModified = dateCol >= 0 ? c.getLong(dateCol) * 1000L : 0L;
+                    rec.mimeType = (mime != null && !mime.isEmpty()) ? mime : guessMimeFromName(name);
+                    rec.category = cat;
+                    rec.durationMs = durCol >= 0 ? Math.max(0L, c.getLong(durCol)) : 0L;
+                    rawList.add(rec);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void collectWhatsAppMediaExplicitly(
+        Context ctx,
+        List<FileScanRecord> out,
+        Set<String> seenPaths,
+        Set<String> seenUris
+    ) {
+        String[] baseMediaRelPaths = new String[] {
+            "Android/media/com.whatsapp/WhatsApp/Media",
+            "WhatsApp/Media",
+            "Android/media/com.whatsapp.w4b/WhatsApp Business/Media",
+            "WhatsApp Business/Media"
+        };
+        String[] mediaSubfolders = new String[] {
+            "WhatsApp Images",
+            "WhatsApp Video",
+            "WhatsApp Video Notes",
+            "WhatsApp Audio",
+            "WhatsApp Voice Notes",
+            "WhatsApp Documents",
+            "WhatsApp Animated Gifs",
+            "WhatsApp Business Images",
+            "WhatsApp Business Video",
+            "WhatsApp Business Video Notes",
+            "WhatsApp Business Audio",
+            "WhatsApp Business Voice Notes",
+            "WhatsApp Business Documents",
+            "WhatsApp Business Animated Gifs"
+        };
+
+        Set<String> visitedDirs = new HashSet<>();
+        for (File volRoot : getAccessibleVolumeRoots(ctx)) {
+            for (String relBase : baseMediaRelPaths) {
+                File mediaBase = new File(volRoot, relBase);
+                if (!mediaBase.exists() || !mediaBase.isDirectory() || !mediaBase.canRead()) continue;
+
+                // Explicitly walk every known media directory regardless of .nomedia
+                for (String subName : mediaSubfolders) {
+                    File subDir = new File(mediaBase, subName);
+                    if (subDir.exists() && subDir.isDirectory() && subDir.canRead()) {
+                        scanSharedVolumeRecursive(subDir, 0, 3, out, seenPaths, visitedDirs, MAX_DIRECT_SCAN_FILES, false, 0L);
+                    }
+                }
+            }
+        }
+        for (FileScanRecord rec : out) {
+            if (rec.uri != null) seenUris.add(rec.uri);
+        }
+    }
+
     private FileIndexSnapshot buildFreshFileIndex(Context ctx, boolean allFilesGranted, boolean hasMediaRead) {
         FileIndexSnapshot snap = new FileIndexSnapshot();
         snap.indexedAtMs = System.currentTimeMillis();
@@ -712,110 +1160,60 @@ public class PhoneManagerPlugin extends Plugin {
         Set<String> seenUris = new HashSet<>();
         Set<String> seenPaths = new HashSet<>();
 
+        // Stage 1 (~150ms): Fast MediaStore SQLite query provides instant catalog + media durations
+        queryMediaStoreCollections(resolver, rawList, seenUris, seenPaths);
+
+        // Stage 2 (~100ms): Explicit WhatsApp & WhatsApp Business Media discovery (handles .nomedia Voice Notes, Audio, Sent)
+        collectWhatsAppMediaExplicitly(ctx, rawList, seenPaths, seenUris);
+
         if (allFilesGranted) {
+            // Stage 3: Bounded shared storage walk (max 12s) to catch custom folders, docs, APKs & archives
             Set<String> visitedDirs = new HashSet<>();
+            long stage3DeadlineMs = System.currentTimeMillis() + STAGE3_SCAN_BUDGET_MS;
             for (File volRoot : getAccessibleVolumeRoots(ctx)) {
-                scanSharedVolumeRecursive(
-                    volRoot,
-                    0,
-                    MAX_DIRECT_SCAN_DEPTH,
-                    rawList,
-                    seenPaths,
-                    visitedDirs,
-                    MAX_DIRECT_SCAN_FILES,
-                    false
-                );
-            }
-            for (FileScanRecord rec : rawList) {
-                if (rec.uri != null) seenUris.add(rec.uri);
-            }
-            // Fast 2-cursor metadata enrichment for video/audio duration badges
-            Map<String, Long> videoDurations = loadMediaDurationsByPath(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
-            Map<String, Long> audioDurations = loadMediaDurationsByPath(resolver, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI);
-            for (FileScanRecord rec : rawList) {
-                if ("videos".equals(rec.category) && rec.path != null) {
-                    Long dur = videoDurations.get(rec.path);
-                    if (dur != null) rec.durationMs = dur;
-                } else if ("audio".equals(rec.category) && rec.path != null) {
-                    Long dur = audioDurations.get(rec.path);
-                    if (dur != null) rec.durationMs = dur;
+                if (rawList.size() >= MAX_DIRECT_SCAN_FILES || System.currentTimeMillis() > stage3DeadlineMs) break;
+                File[] topEntries = volRoot.listFiles();
+                if (topEntries == null) continue;
+                for (File entry : topEntries) {
+                    if (rawList.size() >= MAX_DIRECT_SCAN_FILES || System.currentTimeMillis() > stage3DeadlineMs) break;
+                    if (entry.isDirectory()) {
+                        String dirName = entry.getName();
+                        if ("Android".equalsIgnoreCase(dirName)) {
+                            // Android/data and Android/obb are restricted; Android/media WhatsApp already scanned above
+                            continue;
+                        }
+                        scanSharedVolumeRecursive(
+                            entry,
+                            0,
+                            MAX_DIRECT_SCAN_DEPTH,
+                            rawList,
+                            seenPaths,
+                            visitedDirs,
+                            MAX_DIRECT_SCAN_FILES,
+                            false,
+                            stage3DeadlineMs
+                        );
+                    } else if (entry.isFile()) {
+                        String absPath = entry.getAbsolutePath();
+                        if (seenPaths.contains(absPath)) continue;
+                        long sz = entry.length();
+                        String name = entry.getName();
+                        if (sz > 0L && !isGeneralJunkFile(name, absPath, sz) && seenPaths.add(absPath)) {
+                            FileScanRecord rec = new FileScanRecord();
+                            rec.id = "fs-" + absPath.hashCode();
+                            rec.name = name;
+                            rec.uri = Uri.fromFile(entry).toString();
+                            rec.path = absPath;
+                            rec.size = sz;
+                            rec.dateModified = entry.lastModified();
+                            rec.mimeType = guessMimeFromName(name);
+                            rec.category = classifyFileCategory(name, rec.mimeType, absPath.toLowerCase(Locale.US));
+                            rawList.add(rec);
+                        }
+                    }
                 }
             }
         } else {
-            List<Uri> collectionList = new ArrayList<>(Arrays.asList(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Files.getContentUri("external")
-            ));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                collectionList.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI);
-            }
-
-            for (int cIdx = 0; cIdx < collectionList.size(); cIdx++) {
-                Uri col = collectionList.get(cIdx);
-                List<String> proj = new ArrayList<>(Arrays.asList(
-                    MediaStore.MediaColumns._ID,
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                    MediaStore.MediaColumns.SIZE,
-                    MediaStore.MediaColumns.DATE_MODIFIED,
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    MediaStore.MediaColumns.DATA
-                ));
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    proj.add(MediaStore.MediaColumns.RELATIVE_PATH);
-                }
-                if (cIdx == 1 || cIdx == 2) {
-                    proj.add(MediaStore.MediaColumns.DURATION);
-                }
-                try (Cursor c = resolver.query(col, proj.toArray(new String[0]), MediaStore.MediaColumns.SIZE + " > 0", null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
-                    if (c == null) continue;
-                    int idCol = c.getColumnIndex(MediaStore.MediaColumns._ID);
-                    int nameCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
-                    int sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
-                    int dateCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
-                    int mimeCol = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
-                    int dataCol = c.getColumnIndex(MediaStore.MediaColumns.DATA);
-                    int relCol = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) : -1;
-                    int durCol = (cIdx == 1 || cIdx == 2) ? c.getColumnIndex(MediaStore.MediaColumns.DURATION) : -1;
-
-                    while (c.moveToNext()) {
-                        long id = idCol >= 0 ? c.getLong(idCol) : -1L;
-                        long sz = sizeCol >= 0 ? c.getLong(sizeCol) : 0L;
-                        if (id <= 0 || sz <= 0L) continue;
-                        Uri itemUri = ContentUris.withAppendedId(col, id);
-                        String uriStr = itemUri.toString();
-                        String name = nameCol >= 0 ? c.getString(nameCol) : "";
-                        if (name == null || name.isEmpty()) continue;
-
-                        String dataPath = dataCol >= 0 ? c.getString(dataCol) : "";
-                        String relPath = relCol >= 0 ? c.getString(relCol) : "";
-                        if (isRestrictedScanPath(dataPath) || isRestrictedScanPath(relPath)) continue;
-
-                        if (seenUris.contains(uriStr)) continue;
-                        if (dataPath != null && !dataPath.isEmpty() && seenPaths.contains(dataPath)) continue;
-                        seenUris.add(uriStr);
-                        if (dataPath != null && !dataPath.isEmpty()) seenPaths.add(dataPath);
-
-                        String mime = mimeCol >= 0 ? c.getString(mimeCol) : "";
-                        String folderLower = ((relPath != null ? relPath : "") + " " + (dataPath != null ? dataPath : "")).toLowerCase(Locale.US);
-                        String cat = cIdx == 0 ? "images" : cIdx == 1 ? "videos" : cIdx == 2 ? "audio" : classifyFileCategory(name, mime, folderLower);
-
-                        FileScanRecord rec = new FileScanRecord();
-                        rec.id = cIdx + "-" + id;
-                        rec.name = name;
-                        rec.uri = uriStr;
-                        rec.path = (dataPath != null && !dataPath.isEmpty()) ? dataPath : ((relPath != null && !relPath.isEmpty()) ? relPath : "");
-                        rec.size = sz;
-                        rec.dateModified = dateCol >= 0 ? c.getLong(dateCol) * 1000L : 0L;
-                        rec.mimeType = (mime != null && !mime.isEmpty()) ? mime : guessMimeFromName(name);
-                        rec.category = cat;
-                        rec.durationMs = durCol >= 0 ? Math.max(0L, c.getLong(durCol)) : 0L;
-                        rawList.add(rec);
-                    }
-                } catch (Exception ignored) {}
-            }
-
             // Scan readable public Documents & Downloads directories when All Files Access isn't granted
             File docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
             if (docsDir != null && docsDir.exists() && docsDir.isDirectory() && docsDir.canRead()) {
@@ -834,7 +1232,7 @@ public class PhoneManagerPlugin extends Plugin {
             if (obj == null) continue;
             String treeStr = obj.optString("uri", "");
             if (!treeStr.isEmpty()) {
-                scanSafTreeRecursive(Uri.parse(treeStr), null, 0, 5, rawList, seenUris, seenPaths, false);
+                scanSafTreeRecursive(Uri.parse(treeStr), null, 0, 4, rawList, seenUris, seenPaths, false);
             }
         }
 
@@ -873,7 +1271,8 @@ public class PhoneManagerPlugin extends Plugin {
 
         Collections.sort(rawList, (a, b) -> Long.compare(b.dateModified, a.dateModified));
         populateSnapshotBuckets(snap, rawList);
-        computeDuplicatesSnapshot(ctx, snap);
+        // Compute duplicate SHA-256 hashes lazily in findDuplicates() so initial file indexing finishes in ~1-2s
+        snap.duplicatesComputed = false;
         return snap;
     }
 
@@ -934,9 +1333,12 @@ public class PhoneManagerPlugin extends Plugin {
             }
 
             String waCheck = (pLower + " " + (rec.name != null ? rec.name.toLowerCase(Locale.US) : ""));
-            if (waCheck.contains("whatsapp") && !isRestrictedScanPath(rec.path)) {
-                FileScanRecord waCopy = copyRecordWithCategory(rec, classifyWhatsAppSubcategory(rec));
-                snap.whatsappList.add(waCopy);
+            if (waCheck.contains("whatsapp") && !isRestrictedScanPath(rec.path) && !isWhatsAppJunkFile(rec.name, rec.path, rec.size)) {
+                String waCat = classifyWhatsAppSubcategory(rec);
+                if (waCat != null) {
+                    FileScanRecord waCopy = copyRecordWithCategory(rec, waCat);
+                    snap.whatsappList.add(waCopy);
+                }
             }
         }
         if (snap.largeFilesList.size() > 1) {
@@ -1206,11 +1608,15 @@ public class PhoneManagerPlugin extends Plugin {
     @PluginMethod
     public void syncAllFilesIndex(PluginCall call) {
         boolean forceRefresh = Boolean.TRUE.equals(call.getBoolean("forceRefresh", false));
+        String mode = call.getString("mode", "");
+        String resolvedMode = (mode != null && !mode.trim().isEmpty())
+            ? mode.trim()
+            : (forceRefresh ? "full" : "cached");
         int categoryLimit = Math.max(200, Math.min(4000, call.getInt("categoryLimit", 2000)));
 
         scanExecutor.execute(() -> {
             try {
-                FileIndexSnapshot snap = getOrBuildFileIndex(forceRefresh);
+                FileIndexSnapshot snap = getOrBuildFileIndexMode(resolvedMode);
                 JSObject summaryObj = buildSummaryObjFromSnapshot(snap);
 
                 JSObject categoriesFiles = new JSObject();
@@ -1417,7 +1823,8 @@ public class PhoneManagerPlugin extends Plugin {
 
         Map<Long, List<FileScanRecord>> bySize = new HashMap<>();
         for (FileScanRecord rec : snap.allRecords) {
-            if (rec.size <= 0L || rec.size > DUPLICATE_MAX_FILE_BYTES) continue;
+            if (rec.size < DUPLICATE_MIN_FILE_BYTES || rec.size > DUPLICATE_MAX_FILE_BYTES) continue;
+            if (isGeneralJunkFile(rec.name, rec.path, rec.size)) continue;
             bySize.computeIfAbsent(rec.size, k -> new ArrayList<>()).add(rec);
         }
 
@@ -1713,6 +2120,21 @@ public class PhoneManagerPlugin extends Plugin {
                     if (rec.path != null && !rec.path.isEmpty()) seenPaths.add(rec.path);
                 }
 
+                // Always include explicitly scanned WhatsApp folders if any new SAF/direct items exist
+                if (found.isEmpty()) {
+                    collectWhatsAppMediaExplicitly(getContext(), found, seenPaths, seenUris);
+                    List<FileScanRecord> waFiltered = new ArrayList<>();
+                    for (FileScanRecord rec : found) {
+                        if (!isWhatsAppJunkFile(rec.name, rec.path, rec.size)) {
+                            String waCat = classifyWhatsAppSubcategory(rec);
+                            if (waCat != null) {
+                                waFiltered.add(copyRecordWithCategory(rec, waCat));
+                            }
+                        }
+                    }
+                    found = waFiltered;
+                }
+
                 // Include any additional WhatsApp SAF tree items not yet in snapshot
                 JSONArray safArr = getSavedSafTreeUris();
                 for (int i = 0; i < safArr.length(); i++) {
@@ -1748,11 +2170,25 @@ public class PhoneManagerPlugin extends Plugin {
     }
 
     private String classifyWhatsAppSubcategory(FileScanRecord rec) {
-        String p = (rec.path + "/" + rec.name).toLowerCase(Locale.US);
-        if (p.contains("/sent") || p.contains("sent/") || p.contains("forwarded")) return "forwarded";
-        if (p.contains("voice note") || rec.name.toLowerCase(Locale.US).endsWith(".opus") || p.contains("ptt")) return "voice_notes";
-        if (rec.mimeType.startsWith("image/") || p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png") || p.endsWith(".webp")) return "images";
-        if (rec.mimeType.startsWith("video/") || p.endsWith(".mp4") || p.endsWith(".3gp")) return "videos";
+        if (isWhatsAppJunkFile(rec.name, rec.path, rec.size)) return null;
+        String nameLower = rec.name != null ? rec.name.toLowerCase(Locale.US) : "";
+        String mimeLower = rec.mimeType != null ? rec.mimeType.toLowerCase(Locale.US) : "";
+        String p = ((rec.path != null ? rec.path.replace('\\', '/') : "") + "/" + nameLower).toLowerCase(Locale.US);
+        if (p.contains("/sent/") || p.endsWith("/sent") || p.contains("forwarded")) return "forwarded";
+        if (p.contains("voice note") || nameLower.endsWith(".opus") || p.contains("/ptt/") || p.contains("ptt-")) return "voice_notes";
+        if (p.contains("whatsapp audio") || p.contains("whatsapp business audio") || mimeLower.startsWith("audio/")
+            || nameLower.endsWith(".mp3") || nameLower.endsWith(".m4a") || nameLower.endsWith(".aac")
+            || nameLower.endsWith(".wav") || nameLower.endsWith(".ogg") || nameLower.endsWith(".amr") || nameLower.endsWith(".flac")) {
+            return "audio";
+        }
+        if (mimeLower.startsWith("image/") || nameLower.endsWith(".jpg") || nameLower.endsWith(".jpeg")
+            || nameLower.endsWith(".png") || nameLower.endsWith(".webp") || nameLower.endsWith(".gif") || nameLower.endsWith(".heic")) {
+            return "images";
+        }
+        if (mimeLower.startsWith("video/") || nameLower.endsWith(".mp4") || nameLower.endsWith(".3gp")
+            || nameLower.endsWith(".mkv") || nameLower.endsWith(".mov") || nameLower.endsWith(".webm")) {
+            return "videos";
+        }
         return "documents";
     }
 
@@ -1876,7 +2312,6 @@ public class PhoneManagerPlugin extends Plugin {
                         displayPath = "Pictures/Mo Vibe Compressed/" + outFileName;
                     }
 
-                    invalidateFileIndex(true);
                     JSObject res = new JSObject();
                     res.put("saved", true);
                     res.put("uri", savedUri.toString());
@@ -1935,7 +2370,6 @@ public class PhoneManagerPlugin extends Plugin {
                 );
 
                 Uri savedUri = saveFileToMediaStoreVideos(ctx, tempOut, outName);
-                invalidateFileIndex(true);
                 JSObject res = new JSObject();
                 res.put("saved", true);
                 res.put("uri", savedUri.toString());
@@ -2421,7 +2855,6 @@ public class PhoneManagerPlugin extends Plugin {
                         name
                     );
                     if (created == null) throw new IllegalStateException("Could not create folder via SAF.");
-                    invalidateFileIndex(true);
                     JSObject res = new JSObject();
                     res.put("created", true);
                     res.put("path", created.toString());
@@ -2443,7 +2876,6 @@ public class PhoneManagerPlugin extends Plugin {
                         throw new IllegalStateException("Directory creation denied here. Allow All Files Access or open the folder via SAF.");
                     }
                     MediaScannerConnection.scanFile(getContext(), new String[] { newDir.getAbsolutePath() }, null, null);
-                    invalidateFileIndex(true);
                     JSObject res = new JSObject();
                     res.put("created", true);
                     res.put("path", newDir.getAbsolutePath());
@@ -2488,7 +2920,10 @@ public class PhoneManagerPlugin extends Plugin {
                     String oldAbs = directSrc.getAbsolutePath();
                     if (directSrc.renameTo(dst)) {
                         MediaScannerConnection.scanFile(getContext(), new String[] { oldAbs, dst.getAbsolutePath() }, null, null);
-                        invalidateFileIndex(true);
+                        pruneDeletedRecordsFromCache(
+                            Collections.singleton(Uri.fromFile(directSrc).toString()),
+                            Collections.singleton(oldAbs)
+                        );
                         JSObject res = new JSObject();
                         res.put("renamed", true);
                         res.put("newPath", dst.getAbsolutePath());
@@ -2502,7 +2937,7 @@ public class PhoneManagerPlugin extends Plugin {
                     if (DocumentsContract.isDocumentUri(getContext(), u)) {
                         Uri renamed = DocumentsContract.renameDocument(resolver, u, newName);
                         if (renamed != null) {
-                            invalidateFileIndex(true);
+                            pruneDeletedRecordsFromCache(Collections.singleton(uriStr), null);
                             JSObject res = new JSObject();
                             res.put("renamed", true);
                             res.put("newUri", renamed.toString());
@@ -2515,7 +2950,6 @@ public class PhoneManagerPlugin extends Plugin {
                     cv.put(MediaStore.MediaColumns.DISPLAY_NAME, newName);
                     int updated = resolver.update(u, cv, null, null);
                     if (updated > 0) {
-                        invalidateFileIndex(true);
                         JSObject res = new JSObject();
                         res.put("renamed", true);
                         res.put("newUri", uriStr);
@@ -2675,8 +3109,18 @@ public class PhoneManagerPlugin extends Plugin {
                         }
                     }
                 }
-                if (count > 0) {
-                    invalidateFileIndex(true);
+                if (count > 0 && "move".equals(mode)) {
+                    Set<String> movedUris = new HashSet<>();
+                    Set<String> movedPaths = new HashSet<>();
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject obj = items.optJSONObject(i);
+                        if (obj == null) continue;
+                        String u = obj.optString("uri", "");
+                        String p = obj.optString("path", "");
+                        if (!u.isEmpty()) movedUris.add(u);
+                        if (!p.isEmpty()) movedPaths.add(p);
+                    }
+                    pruneDeletedRecordsFromCache(movedUris, movedPaths);
                 }
                 JSObject res = new JSObject();
                 res.put("processedCount", count);
@@ -2700,6 +3144,8 @@ public class PhoneManagerPlugin extends Plugin {
     private void executeDeleteItems(PluginCall call, JSArray items) {
         ContentResolver resolver = getContext().getContentResolver();
         List<Uri> consentUris = new ArrayList<>();
+        Set<String> removedUris = new HashSet<>();
+        Set<String> removedPaths = new HashSet<>();
         int deleted = 0;
 
         for (int i = 0; i < items.length(); i++) {
@@ -2710,6 +3156,8 @@ public class PhoneManagerPlugin extends Plugin {
             try {
                 if (tryDeleteSingleUriOrFile(resolver, uriStr, pathStr)) {
                     deleted++;
+                    if (!uriStr.isEmpty()) removedUris.add(uriStr);
+                    if (!pathStr.isEmpty()) removedPaths.add(pathStr);
                 }
             } catch (SecurityException sec) {
                 if (uriStr.startsWith("content://")) {
@@ -2719,15 +3167,17 @@ public class PhoneManagerPlugin extends Plugin {
         }
 
         if (deleted > 0) {
-            invalidateFileIndex(true);
+            pruneDeletedRecordsFromCache(removedUris, removedPaths);
         }
 
         if (!consentUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getActivity() != null) {
             bridge.saveCall(call);
             pendingConsentCallId = call.getCallbackId();
             int finalDeletedSoFar = deleted;
+            Set<String> consentUriStrings = new HashSet<>();
+            for (Uri cu : consentUris) consentUriStrings.add(cu.toString());
             pendingConsentRetry = () -> {
-                invalidateFileIndex(true);
+                pruneDeletedRecordsFromCache(consentUriStrings, null);
                 JSObject done = new JSObject();
                 done.put("deletedCount", finalDeletedSoFar + consentUris.size());
                 call.resolve(done);
@@ -2880,7 +3330,6 @@ public class PhoneManagerPlugin extends Plugin {
                 }
 
                 Uri savedUri = saveFileToMediaStoreDownloads(ctx, tempZip, finalZipName, "application/zip", "Mo Vibe Archives");
-                invalidateFileIndex(true);
                 JSObject res = new JSObject();
                 res.put("saved", true);
                 res.put("uri", savedUri.toString());
@@ -2966,7 +3415,6 @@ public class PhoneManagerPlugin extends Plugin {
                 }
 
                 MediaScannerConnection.scanFile(ctx, new String[] { extractBase.getAbsolutePath() }, null, null);
-                invalidateFileIndex(true);
                 JSObject res = new JSObject();
                 res.put("extracted", true);
                 res.put("extractedCount", extractedCount);
@@ -3098,10 +3546,20 @@ public class PhoneManagerPlugin extends Plugin {
             || norm.contains("/android/obb/")
             || norm.endsWith("/android/obb")
             || norm.contains("android/obb/")
+            || norm.contains("/.thumbnails")
+            || norm.contains("/.trash")
             || norm.contains("/whatsapp/databases")
             || norm.contains("/whatsapp business/databases")
             || norm.contains("/whatsapp/backups")
-            || norm.contains("/whatsapp business/backups");
+            || norm.contains("/whatsapp business/backups")
+            || norm.contains("/whatsapp/media/.shared")
+            || norm.contains("/whatsapp/media/.links")
+            || norm.contains("/whatsapp/media/.thumbs")
+            || norm.contains("/whatsapp/media/whatsapp stickers")
+            || norm.contains("/whatsapp business/media/.shared")
+            || norm.contains("/whatsapp business/media/.links")
+            || norm.contains("/whatsapp business/media/.thumbs")
+            || norm.contains("/whatsapp business/media/whatsapp stickers");
     }
 
     private String toCanonicalKey(String path) {
@@ -3202,31 +3660,32 @@ public class PhoneManagerPlugin extends Plugin {
         Set<String> seenPaths,
         Set<String> visitedDirs,
         int maxFiles,
-        boolean whatsappClassify
+        boolean whatsappClassify,
+        long deadlineMs
     ) {
         if (depth > maxDepth || dir == null || !dir.isDirectory() || out.size() >= maxFiles) return;
+        if (deadlineMs > 0L && System.currentTimeMillis() > deadlineMs) return;
         if (shouldSkipScanDirectory(dir)) return;
 
-        String canonDir;
-        try {
-            canonDir = dir.getCanonicalPath();
-        } catch (Exception e) {
-            canonDir = dir.getAbsolutePath();
-        }
-        if (!visitedDirs.add(canonDir)) return;
+        // Avoid slow FUSE getCanonicalPath() syscalls inside nested directories
+        String dirKey = depth == 0 ? toCanonicalKey(dir.getAbsolutePath()) : dir.getAbsolutePath();
+        if (dirKey != null && !visitedDirs.add(dirKey)) return;
 
         File[] children = dir.listFiles();
         if (children == null) return;
         for (File f : children) {
             if (out.size() >= maxFiles) return;
+            if (deadlineMs > 0L && System.currentTimeMillis() > deadlineMs) return;
             if (f.isDirectory()) {
-                scanSharedVolumeRecursive(f, depth + 1, maxDepth, out, seenPaths, visitedDirs, maxFiles, whatsappClassify);
+                scanSharedVolumeRecursive(f, depth + 1, maxDepth, out, seenPaths, visitedDirs, maxFiles, whatsappClassify, deadlineMs);
             } else if (f.isFile()) {
+                String absPath = f.getAbsolutePath();
+                if (seenPaths.contains(absPath)) continue;
                 long sz = f.length();
                 if (sz <= 0L) continue;
-                String absPath = f.getAbsolutePath();
-                if (!seenPaths.add(absPath)) continue;
                 String name = f.getName();
+                if (isGeneralJunkFile(name, absPath, sz)) continue;
+                if (!seenPaths.add(absPath)) continue;
                 FileScanRecord rec = new FileScanRecord();
                 rec.id = "fs-" + absPath.hashCode();
                 rec.name = name;
@@ -3235,9 +3694,13 @@ public class PhoneManagerPlugin extends Plugin {
                 rec.size = sz;
                 rec.dateModified = f.lastModified();
                 rec.mimeType = guessMimeFromName(name);
-                rec.category = whatsappClassify
-                    ? classifyWhatsAppSubcategory(rec)
-                    : classifyFileCategory(name, rec.mimeType, absPath.toLowerCase(Locale.US));
+                if (whatsappClassify) {
+                    String waCat = classifyWhatsAppSubcategory(rec);
+                    if (waCat == null) continue;
+                    rec.category = waCat;
+                } else {
+                    rec.category = classifyFileCategory(name, rec.mimeType, absPath.toLowerCase(Locale.US));
+                }
                 out.add(rec);
             }
         }
@@ -3254,8 +3717,9 @@ public class PhoneManagerPlugin extends Plugin {
                 long sz = f.length();
                 if (sz <= 0L) continue;
                 String path = f.getAbsolutePath();
-                if (!seen.add(path)) continue;
                 String name = f.getName();
+                if (isGeneralJunkFile(name, path, sz)) continue;
+                if (!seen.add(path)) continue;
                 FileScanRecord rec = new FileScanRecord();
                 rec.id = "fs-" + path.hashCode();
                 rec.name = name;
@@ -3264,7 +3728,13 @@ public class PhoneManagerPlugin extends Plugin {
                 rec.size = sz;
                 rec.dateModified = f.lastModified();
                 rec.mimeType = guessMimeFromName(name);
-                rec.category = whatsappClassify ? classifyWhatsAppSubcategory(rec) : classifyFileCategory(name, rec.mimeType, path.toLowerCase(Locale.US));
+                if (whatsappClassify) {
+                    String waCat = classifyWhatsAppSubcategory(rec);
+                    if (waCat == null) continue;
+                    rec.category = waCat;
+                } else {
+                    rec.category = classifyFileCategory(name, rec.mimeType, path.toLowerCase(Locale.US));
+                }
                 out.add(rec);
             }
         }
@@ -3295,13 +3765,17 @@ public class PhoneManagerPlugin extends Plugin {
                 long sz = c.getLong(3);
                 long mod = c.getLong(4);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (name != null && (name.startsWith(".") || name.toLowerCase(Locale.US).contains("sticker") || name.equalsIgnoreCase("databases") || name.equalsIgnoreCase("backups"))) {
+                        continue;
+                    }
                     scanSafTreeRecursive(treeUri, childDocId, depth + 1, maxDepth, out, seenUris, seenCanonicalPaths, whatsappClassify);
                 } else if (sz > 0L) {
+                    if (isGeneralJunkFile(name, childDocId, sz)) continue;
                     Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
                     String uriStr = docUri.toString();
                     String primaryAbs = null;
                     if (childDocId != null && childDocId.startsWith("primary:")) {
-                        primaryAbs = toCanonicalKey(Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + childDocId.substring(8));
+                        primaryAbs = Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + childDocId.substring(8);
                     }
                     if (seenUris.contains(uriStr) || (primaryAbs != null && seenCanonicalPaths.contains(primaryAbs))) continue;
                     seenUris.add(uriStr);
@@ -3314,7 +3788,13 @@ public class PhoneManagerPlugin extends Plugin {
                     rec.size = sz;
                     rec.dateModified = mod;
                     rec.mimeType = mime != null ? mime : "application/octet-stream";
-                    rec.category = whatsappClassify ? classifyWhatsAppSubcategory(rec) : classifyFileCategory(rec.name, rec.mimeType, childDocId.toLowerCase(Locale.US));
+                    if (whatsappClassify) {
+                        String waCat = classifyWhatsAppSubcategory(rec);
+                        if (waCat == null) continue;
+                        rec.category = waCat;
+                    } else {
+                        rec.category = classifyFileCategory(rec.name, rec.mimeType, childDocId.toLowerCase(Locale.US));
+                    }
                     out.add(rec);
                 }
             }

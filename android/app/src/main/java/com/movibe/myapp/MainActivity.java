@@ -10,7 +10,6 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AudioLibraryPlugin.class);
         registerPlugin(PhoneManagerPlugin.class);
-        registerPlugin(GmailAuthPlugin.class);
         super.onCreate(savedInstanceState);
         if (this.bridge != null && this.bridge.getWebView() != null) {
             this.bridge.getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);

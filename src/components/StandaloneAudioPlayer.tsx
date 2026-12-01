@@ -36,6 +36,8 @@ import {
 import {
   extractWebAudioCoverArt,
   getGeneratedAudioArtworkUrl,
+  invalidateAudioTrackArtworkCache,
+  updateAudioTrackArtworkCache,
 } from '../utils/audioArtwork';
 import { decodeAudioData } from '../utils/audioAnalyzer';
 import {
@@ -207,7 +209,7 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
   const lastResumeSavedAtRef = useRef<number>(0);
   const pendingInitialSeekRef = useRef<{ trackId: string; sec: number } | null>(null);
   const stopTriggeredTrackRef = useRef<string | null>(null);
-  const [showTrackOptionsPanel, setShowTrackOptionsPanel] = useState<boolean>(true);
+  const [showTrackOptionsPanel, setShowTrackOptionsPanel] = useState<boolean>(false);
 
   const webFxCtxRef = useRef<AudioContext | null>(null);
   const webFxSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
@@ -486,15 +488,20 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
     }
   }, [pauseSignal]);
 
-  const loadDeviceAudios = async () => {
+  const lastAudioSyncAtRef = useRef<number>(0);
+
+  const loadDeviceAudios = async (silent = false) => {
     if (!isNativeAndroid()) return;
-    setIsLoadingLibrary(true);
+    if (!silent) {
+      setIsLoadingLibrary(true);
+    }
     setErrorMessage(null);
     try {
       const res = await AudioLibrary.getAllAudioFiles();
       if (res.granted) {
         setPermissionDenied(false);
         const list = res.songs || [];
+        lastAudioSyncAtRef.current = Date.now();
         setSongs(list);
         onSongsLoaded(list);
         if (currentTrackRef.current && list.length > 0) {
@@ -508,18 +515,40 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
       }
     } catch (err) {
       console.error('Failed to load phone audio library:', err);
-      setErrorMessage('Could not read audio files from your phone.');
+      if (!silent) {
+        setErrorMessage('Could not read audio files from your phone.');
+      }
     } finally {
-      setIsLoadingLibrary(false);
+      if (!silent) {
+        setIsLoadingLibrary(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (isActiveTab && isNativeAndroid() && !hasAutoLoadedRef.current) {
-      hasAutoLoadedRef.current = true;
-      void loadDeviceAudios();
+    if (isActiveTab && isNativeAndroid()) {
+      if (!hasAutoLoadedRef.current) {
+        hasAutoLoadedRef.current = true;
+        void loadDeviceAudios(false);
+      } else if (Date.now() - lastAudioSyncAtRef.current > 2500) {
+        void loadDeviceAudios(songsRef.current.length > 0);
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveTab]);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    const handleMediaRefresh = () => {
+      if (Date.now() - lastAudioSyncAtRef.current < 2000) return;
+      void loadDeviceAudios(songsRef.current.length > 0);
+    };
+    window.addEventListener('movibe:media-refresh', handleMediaRefresh);
+    return () => {
+      window.removeEventListener('movibe:media-refresh', handleMediaRefresh);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Library organization & 3-dots menu states
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilterTab>('all');
@@ -1680,20 +1709,64 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
     try {
       const extMatch = song.displayName.match(/\.[^/.]+$/);
       const ext = extMatch ? extMatch[0] : '.mp3';
-      const newDisplayName = `${data.title}${ext}`;
+      const baseTitle = data.title.trim() || song.title || song.displayName.replace(/\.[^/.]+$/, '');
+      const newDisplayName = `${baseTitle}${ext}`;
+      let updatedUri = song.uri;
+      let resolvedDisplayName = newDisplayName;
+      let nativeThumbUrl: string | undefined;
+      let embeddedOnDevice = false;
+      let updatedHasEmbeddedArt = song.hasEmbeddedArt;
+      let hadNativeWriteError = false;
 
       if (isNativeAndroid() && song.uri && !song.uri.startsWith('blob:')) {
         try {
-          await AudioLibrary.renameAudioFile({
+          const saveRes = await AudioLibrary.saveAudioMetadata({
             uri: song.uri,
             id: song.id,
-            newTitle: data.title,
-            newDisplayName,
-            newArtist: data.artist,
-            newAlbum: data.album,
+            title: baseTitle,
+            displayName: newDisplayName,
+            artist: data.artist,
+            albumArtist: data.albumArtist,
+            album: data.album,
+            grouping: data.grouping,
+            composer: data.composer,
+            comments: data.comments,
+            genre: data.genre,
+            year: data.year,
+            trackNumber: data.trackNumber,
+            trackTotal: data.trackTotal,
+            discNumber: data.discNumber,
+            discTotal: data.discTotal,
+            bpm: data.bpm,
+            partOfCompilation: data.partOfCompilation,
+            artworkDataUrl: data.removeCustomArtwork ? undefined : data.artworkDataUrl,
+            removeArtwork: Boolean(data.removeCustomArtwork),
           });
+          if (saveRes.cancelled) {
+            showToast('Permission cancelled — audio file was not changed');
+            return;
+          }
+          if (saveRes.saved) {
+            embeddedOnDevice = Boolean(saveRes.embeddedTagsWritten);
+            updatedHasEmbeddedArt = saveRes.hasEmbeddedArt;
+            if (saveRes.uri) updatedUri = saveRes.uri;
+            if (saveRes.displayName) resolvedDisplayName = saveRes.displayName;
+            if (data.removeCustomArtwork) {
+              invalidateAudioTrackArtworkCache(song);
+            } else if (saveRes.filePath || saveRes.localUrl) {
+              const rawUrl = resolvePlayableAudioUrl({
+                filePath: saveRes.filePath,
+                localUrl: saveRes.localUrl || '',
+              });
+              if (rawUrl) {
+                nativeThumbUrl = `${rawUrl}?v=${Date.now()}`;
+                updateAudioTrackArtworkCache(song, nativeThumbUrl);
+              }
+            }
+            window.dispatchEvent(new Event('movibe:media-refresh'));
+          }
         } catch {
-          // Local lock override still applies cleanly even if MediaStore rejects write consent
+          hadNativeWriteError = true;
         }
       }
 
@@ -1704,7 +1777,7 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
       setLockedInfoMap((prev) => ({
         ...prev,
         [song.id]: {
-          title: data.title,
+          title: baseTitle,
           artist: data.artist,
           albumArtist: data.albumArtist,
           album: data.album,
@@ -1726,17 +1799,21 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
         },
       }));
 
+      const nextThumb = data.removeCustomArtwork
+        ? undefined
+        : nativeThumbUrl || resolvedArtworkDataUrl || song.thumbnailUrl;
+
       const nextSongs = songs.map((s) => {
         if (s.id !== song.id) return s;
         return {
           ...s,
-          title: data.title,
+          uri: updatedUri,
+          title: baseTitle,
           artist: data.artist,
           album: data.album,
-          displayName: newDisplayName,
-          thumbnailUrl: data.removeCustomArtwork
-            ? undefined
-            : resolvedArtworkDataUrl || s.thumbnailUrl,
+          displayName: resolvedDisplayName,
+          hasEmbeddedArt: data.removeCustomArtwork ? false : updatedHasEmbeddedArt,
+          thumbnailUrl: nextThumb,
         };
       });
       setSongs(nextSongs);
@@ -1746,18 +1823,31 @@ export const StandaloneAudioPlayer: React.FC<StandaloneAudioPlayerProps> = ({
           prev
             ? {
                 ...prev,
-                title: data.title,
+                uri: updatedUri,
+                title: baseTitle,
                 artist: data.artist,
                 album: data.album,
-                displayName: newDisplayName,
-                thumbnailUrl: data.removeCustomArtwork
-                  ? undefined
-                  : resolvedArtworkDataUrl || prev.thumbnailUrl,
+                displayName: resolvedDisplayName,
+                hasEmbeddedArt: data.removeCustomArtwork ? false : updatedHasEmbeddedArt,
+                thumbnailUrl: nextThumb,
               }
             : prev
         );
       }
-      showToast(data.locked ? 'Track info saved & locked' : 'Track info saved');
+      if (isNativeAndroid() && currentTrack) {
+        void AudioLibrary.updateMusicQueue({ songs: nextSongs }).catch(() => {});
+      }
+      if (hadNativeWriteError) {
+        showToast('Saved in Mo Vibe; phone file write permission was denied');
+      } else if (embeddedOnDevice) {
+        showToast(
+          data.locked
+            ? 'Track info & artwork embedded in audio file and locked'
+            : 'Track info & artwork saved to audio file'
+        );
+      } else {
+        showToast(data.locked ? 'Track info saved & locked' : 'Track info saved');
+      }
       setInfoLockModalSong(null);
     } finally {
       setIsSavingLockedInfo(false);

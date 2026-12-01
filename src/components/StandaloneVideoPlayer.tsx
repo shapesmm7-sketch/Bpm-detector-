@@ -55,6 +55,8 @@ import {
   MoreVertical,
   Pencil,
   CheckCircle2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   VideoActionSheetModal,
@@ -90,6 +92,9 @@ import {
 } from '../utils/timelineComposer';
 
 const DEFAULT_VIDEO_CROP: VideoCropRect = { left: 0, top: 0, right: 1, bottom: 1 };
+const MAX_IMAGE_CLIP_SEC = 14400; // Up to 4 hours for photos so users can match any song length
+const BLACK_CANVAS_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAADElEQVR42mNk+M8AAAICAQABsX/S4AAAAABJRU5ErkJggg==';
 
 type VideoLibraryFilterTab = 'all' | 'favorites' | 'playlists' | 'hidden';
 type VideoPlaybackScope =
@@ -945,6 +950,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
   const splitAddImageInputRef = useRef<HTMLInputElement | null>(null);
   const splitOverlayVideoInputRef = useRef<HTMLInputElement | null>(null);
   const splitOverlayImageInputRef = useRef<HTMLInputElement | null>(null);
+  const photoOnlyUploadInputRef = useRef<HTMLInputElement | null>(null);
   const overlayVideoElsRef = useRef<Record<string, HTMLVideoElement | null>>({});
   const overlayLastSeekMsRef = useRef<Record<string, number>>({});
   const overlayWasVisibleRef = useRef<Record<string, boolean>>({});
@@ -1133,8 +1139,11 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
   const [animPreviewElapsed, setAnimPreviewElapsed] = useState<number>(2);
   const [animPreviewTrigger, setAnimPreviewTrigger] = useState<number>(0);
   const [showAddMediaMenu, setShowAddMediaMenu] = useState<boolean>(false);
-  const [activeSplitPicker, setActiveSplitPicker] = useState<'none' | 'audio' | 'video' | 'image' | 'overlay'>('none');
+  const [activeSplitPicker, setActiveSplitPicker] = useState<
+    'none' | 'audio' | 'video' | 'image' | 'overlay' | 'photo_start'
+  >('none');
   const [overlayPickerTab, setOverlayPickerTab] = useState<'video' | 'image'>('video');
+  const [timelineZoomScale, setTimelineZoomScale] = useState<number>(1);
   const [deviceSongs, setDeviceSongs] = useState<AudioTrackItem[]>([]);
   const [isLoadingAudioPicker, setIsLoadingAudioPicker] = useState<boolean>(false);
   const [audioPermissionDenied, setAudioPermissionDenied] = useState<boolean>(false);
@@ -1333,15 +1342,18 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     splitCustomAudio,
   };
 
-  // Dynamic pixel scale so short/medium clips match TikTok's crisp 1-second ruler and long videos stay smooth
+  // Dynamic pixel scale so short/medium clips match crisp 1-second ruler and long videos stay smooth, with user zoom control
   const splitPxPerSec = useMemo(() => {
-    const dur = editMode === 'split' ? totalSplitDuration : duration;
-    if (dur <= 0) return 44;
-    if (dur <= 45) return 48;
-    if (dur <= 150) return 30;
-    if (dur <= 480) return 18;
-    return Math.max(8, Math.min(16, 4800 / dur));
-  }, [editMode, totalSplitDuration, duration]);
+    const dur = editMode === 'split' ? maxSplitTimelineDuration || totalSplitDuration : duration;
+    let base = 44;
+    if (dur > 0) {
+      if (dur <= 45) base = 48;
+      else if (dur <= 150) base = 30;
+      else if (dur <= 480) base = 18;
+      else base = Math.max(6, Math.min(16, 4800 / dur));
+    }
+    return Math.max(2.5, Math.min(110, Number((base * timelineZoomScale).toFixed(2))));
+  }, [editMode, maxSplitTimelineDuration, totalSplitDuration, duration, timelineZoomScale]);
 
   const clearHideTimer = () => {
     if (hideControlsTimerRef.current !== null) {
@@ -2361,32 +2373,59 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     }
   }, [pauseSignal]);
 
-  const loadDeviceVideos = async () => {
+  const lastVideoSyncAtRef = useRef<number>(0);
+
+  const loadDeviceVideos = async (silent = false) => {
     if (!isNativeAndroid()) return;
-    setIsLoadingLibrary(true);
+    if (!silent) {
+      setIsLoadingLibrary(true);
+    }
     setErrorMessage(null);
     try {
       const res = await AudioLibrary.getAllVideoFiles();
       if (res.granted) {
         setPermissionDenied(false);
+        lastVideoSyncAtRef.current = Date.now();
         setVideos(res.videos || []);
       } else {
         setPermissionDenied(true);
       }
     } catch (err) {
       console.error('Failed to load phone video library:', err);
-      setErrorMessage('Could not read video files from your phone.');
+      if (!silent) {
+        setErrorMessage('Could not read video files from your phone.');
+      }
     } finally {
-      setIsLoadingLibrary(false);
+      if (!silent) {
+        setIsLoadingLibrary(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (isActiveTab && isNativeAndroid() && !hasAutoLoadedRef.current) {
-      hasAutoLoadedRef.current = true;
-      void loadDeviceVideos();
+    if (isActiveTab && isNativeAndroid()) {
+      if (!hasAutoLoadedRef.current) {
+        hasAutoLoadedRef.current = true;
+        void loadDeviceVideos(false);
+      } else if (Date.now() - lastVideoSyncAtRef.current > 2500) {
+        void loadDeviceVideos(videosRef.current.length > 0);
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveTab]);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    const handleMediaRefresh = () => {
+      if (Date.now() - lastVideoSyncAtRef.current < 2000) return;
+      void loadDeviceVideos(videosRef.current.length > 0);
+    };
+    window.addEventListener('movibe:media-refresh', handleMediaRefresh);
+    return () => {
+      window.removeEventListener('movibe:media-refresh', handleMediaRefresh);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const videosRef = useRef<VideoTrackItem[]>(videos);
   videosRef.current = videos;
@@ -3297,8 +3336,13 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     setMainVideoCrop(DEFAULT_VIDEO_CROP);
     setIsMainCropActive(false);
     setActiveCropAspect('free');
+    setTimelineZoomScale(1);
     lastActiveAudioSegIdRef.current = null;
     setEditMode('none');
+    if (currentVideo?.id.startsWith('photo-project-')) {
+      void closePlayer();
+      return;
+    }
     // Restore original main video source if multi-clip playback switched it
     if (videoRef.current && mainVideoUrlRef.current && deckUrlsRef.current.A !== mainVideoUrlRef.current) {
       deckUrlsRef.current.A = mainVideoUrlRef.current;
@@ -3341,6 +3385,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     setMainVideoCrop(DEFAULT_VIDEO_CROP);
     setIsMainCropActive(false);
     setActiveCropAspect('free');
+    setTimelineZoomScale(1);
     if (videoRef.current && videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
       setMainMediaDims({ w: videoRef.current.videoWidth, h: videoRef.current.videoHeight });
     }
@@ -4134,9 +4179,11 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     }
   };
 
-  const loadDeviceImages = async () => {
+  const loadDeviceImages = async (silent = false) => {
     if (!isNativeAndroid()) return;
-    setIsLoadingImagePicker(true);
+    if (!silent) {
+      setIsLoadingImagePicker(true);
+    }
     try {
       const res = await AudioLibrary.getAllImageFiles();
       if (res.granted) {
@@ -4148,8 +4195,171 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
     } catch (err) {
       console.error('Failed to load phone images:', err);
     } finally {
-      setIsLoadingImagePicker(false);
+      if (!silent) {
+        setIsLoadingImagePicker(false);
+      }
     }
+  };
+
+  const openPhotoStartModal = () => {
+    setShowAddMediaMenu(false);
+    setActiveSplitPicker('photo_start');
+    if (isNativeAndroid()) {
+      void loadDeviceImages(deviceImages.length > 0);
+    }
+  };
+
+  const startSplitWithPhoto = async (img: ImageTrackItem) => {
+    setIsPreparingSplitMedia(true);
+    try {
+      let playableUrl = img.webUrl || '';
+      if (!playableUrl && isNativeAndroid()) {
+        const prepared = await AudioLibrary.prepareMediaFile({
+          uri: img.uri,
+          displayName: img.displayName || img.title,
+          mediaKind: 'image',
+          keepAlive: true,
+        });
+        playableUrl = resolvePlayableAudioUrl(prepared);
+      }
+      if (!playableUrl) throw new Error('Photo source unavailable');
+
+      let imgW = img.width || 1080;
+      let imgH = img.height || 1920;
+      await new Promise<void>((resolve) => {
+        const probe = new Image();
+        const timer = window.setTimeout(resolve, 1500);
+        probe.onload = () => {
+          window.clearTimeout(timer);
+          if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+            imgW = probe.naturalWidth;
+            imgH = probe.naturalHeight;
+          }
+          resolve();
+        };
+        probe.onerror = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        probe.src = playableUrl;
+      });
+
+      const baseTitle = img.title || img.displayName || 'Photo Video';
+      const safeFileBase = baseTitle.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'photo_video';
+      const syntheticProject: VideoTrackItem = {
+        id: `photo-project-${Date.now()}`,
+        title: baseTitle,
+        displayName: `${safeFileBase}.mp4`,
+        durationMs: 5000,
+        size: img.size || 0,
+        mimeType: 'video/mp4',
+        resolution: `${imgW}x${imgH}`,
+        uri: playableUrl,
+        webUrl: playableUrl,
+        thumbnailUrl: img.thumbnailUrl || imageThumbnailCache.get(img.id) || playableUrl,
+      };
+
+      pauseAllSplitVideos();
+      if (videoRef.current) {
+        videoRef.current.pause();
+        videoRef.current.removeAttribute('src');
+        videoRef.current.load();
+      }
+      if (standbyVideoRef.current) {
+        standbyVideoRef.current.pause();
+        standbyVideoRef.current.removeAttribute('src');
+        standbyVideoRef.current.load();
+      }
+      mainVideoUrlRef.current = '';
+      deckUrlsRef.current = { A: '', B: '' };
+      pendingDeckSeekRef.current = { A: null, B: null };
+      standbyPreloadRef.current = null;
+      activeSplitDeckRef.current = 'A';
+      setActiveSplitDeck('A');
+
+      setCurrentVideo(syntheticProject);
+      setIsPlayerOpen(true);
+      setShowControls(true);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDuration(5);
+      setEditStatusMessage(null);
+      setEditErrorMessage(null);
+      setLastSavedClip(null);
+      setIsPreviewingTrim(false);
+      setIsMaskingTrimSeek(false);
+      setShowAddMediaMenu(false);
+      setActiveSplitPicker('none');
+      setIsTextEditorOpen(false);
+      setSelectedTextId(null);
+      setSplitTextOverlays([]);
+      setSplitOverlays([]);
+      setSelectedOverlayId(null);
+      setActiveTrimDrag(null);
+      setActiveAudioTrimDrag(null);
+      setActiveTextTrimDrag(null);
+      setActiveOverlayTrimDrag(null);
+      setActiveOverlayMoveDrag(null);
+      setActiveTextMoveDrag(null);
+      setActiveVideoMoveDrag(null);
+      setSplitCustomAudio(null);
+      setSplitAudioSegments([]);
+      setSelectedAudioSegId(null);
+      setMainVideoCrop(DEFAULT_VIDEO_CROP);
+      setIsMainCropActive(false);
+      setActiveCropAspect('free');
+      setTimelineZoomScale(1);
+      setMainMediaDims({ w: imgW, h: imgH });
+      lastActiveAudioSegIdRef.current = null;
+      setExportProgressPct(null);
+
+      const initialSeg: TimelineClipSegment = {
+        id: `seg-photo-${Date.now()}`,
+        mediaType: 'image',
+        title: baseTitle,
+        sourceUrl: playableUrl,
+        sourceUri: img.uri,
+        sourceDisplayName: img.displayName || 'photo.jpg',
+        thumbnailUrl: img.thumbnailUrl || imageThumbnailCache.get(img.id) || playableUrl,
+        sourceStart: 0,
+        sourceEnd: 5.0,
+        maxSourceDuration: MAX_IMAGE_CLIP_SEC,
+        removed: false,
+      };
+      setSplitSegments([initialSeg]);
+      setSelectedTrackType('video');
+      setSelectedSplitSegId(initialSeg.id);
+      setSplitUndoStack([]);
+      setSplitRedoStack([]);
+      setEditMode('split');
+    } catch (err) {
+      console.error('Failed to start photo video:', err);
+      setEditErrorMessage('Could not load selected photo.');
+    } finally {
+      setIsPreparingSplitMedia(false);
+    }
+  };
+
+  const handleUploadPhotoStartFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    const url = URL.createObjectURL(file);
+    webObjectUrlsRef.current.push(url);
+    const title = file.name.replace(/\.[^/.]+$/, '');
+    const newImgItem: ImageTrackItem = {
+      id: `upload-start-img-${Date.now()}`,
+      title,
+      displayName: file.name,
+      width: 0,
+      height: 0,
+      size: file.size,
+      mimeType: file.type || 'image/*',
+      uri: url,
+      webUrl: url,
+      thumbnailUrl: url,
+    };
+    setDeviceImages((prev) => [newImgItem, ...prev]);
+    await startSplitWithPhoto(newImgItem);
   };
 
   const openAddVideoPickerModal = () => {
@@ -4289,7 +4499,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
         thumbnailUrl: img.thumbnailUrl || imageThumbnailCache.get(img.id) || playableUrl,
         sourceStart: 0,
         sourceEnd: Number(defaultDur.toFixed(2)),
-        maxSourceDuration: 60,
+        maxSourceDuration: MAX_IMAGE_CLIP_SEC,
         timelineStart: insertAt,
         x: Math.min(0.78, 0.5 + stagger),
         y: Math.min(0.78, 0.5 - stagger),
@@ -4528,7 +4738,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
         thumbnailUrl: img.thumbnailUrl || imageThumbnailCache.get(img.id) || playableUrl,
         sourceStart: 0,
         sourceEnd: 3.0,
-        maxSourceDuration: 30,
+        maxSourceDuration: MAX_IMAGE_CLIP_SEC,
         removed: false,
       };
       const prevTotal = totalSplitDuration;
@@ -4893,12 +5103,16 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
       );
 
       const savedTitle = `${currentVideo.title || currentVideo.displayName} (Edited)`;
+      const outExportFileName = isNativeAndroid()
+        ? composed.fileName.replace(/\.webm$/i, '.mp4')
+        : composed.fileName;
       const savedRes = await saveExportedVideoBlob(
         composed.blob,
-        composed.fileName,
+        outExportFileName,
         savedTitle,
         composed.durationMs,
-        composed.resolution
+        composed.resolution,
+        true
       );
 
       if (savedRes.video) {
@@ -5025,6 +5239,17 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
         className="hidden"
         onChange={(e) => {
           void handleUploadOverlayImageFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      <input
+        ref={photoOnlyUploadInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          void handleUploadPhotoStartFiles(e.target.files);
           e.target.value = '';
         }}
       />
@@ -6951,6 +7176,48 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                 <button
                   type="button"
                   data-keep-selection="true"
+                  onClick={() =>
+                    setTimelineZoomScale((z) => Math.max(0.15, Number((z * 0.65).toFixed(2))))
+                  }
+                  className="min-w-[30px] min-h-[34px] rounded-lg hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                  title="Zoom out timeline (see more minutes)"
+                  aria-label="Zoom out timeline"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-keep-selection="true"
+                  onClick={() => {
+                    const dur = Math.max(1, maxSplitTimelineDuration || totalSplitDuration || 5);
+                    if (dur > 10) {
+                      const fitPx = 220 / dur;
+                      const base = dur <= 45 ? 48 : dur <= 150 ? 30 : dur <= 480 ? 18 : Math.max(6, Math.min(16, 4800 / dur));
+                      setTimelineZoomScale(Math.max(0.15, Math.min(2.5, Number((fitPx / base).toFixed(2)))));
+                    } else {
+                      setTimelineZoomScale(1);
+                    }
+                  }}
+                  className="px-1.5 min-h-[30px] rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold text-slate-200 cursor-pointer"
+                  title="Fit full timeline on screen"
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  data-keep-selection="true"
+                  onClick={() =>
+                    setTimelineZoomScale((z) => Math.min(2.5, Number((z * 1.45).toFixed(2))))
+                  }
+                  className="min-w-[30px] min-h-[34px] rounded-lg hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                  title="Zoom in timeline"
+                  aria-label="Zoom in timeline"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-keep-selection="true"
                   onClick={handleUndoSplit}
                   disabled={splitUndoStack.length === 0}
                   className="min-w-[36px] min-h-[36px] rounded-lg hover:bg-white/10 disabled:opacity-30 text-white flex items-center justify-center cursor-pointer"
@@ -7318,7 +7585,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
 
                       const isMovingVideoSeg = activeVideoMoveDrag?.segId === seg.id;
                       const canDragReorderVideo =
-                        splitSegments.length > 1 && isSelected && !seg.removed;
+                        splitSegments.length > 1 && !seg.removed;
                       const isDropTargetBefore =
                         activeVideoMoveDrag &&
                         !isMovingVideoSeg &&
@@ -7353,9 +7620,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                           <button
                             type="button"
                             onPointerDown={(e) => {
-                              if (!canDragReorderVideo && e.pointerType !== 'mouse') return;
                               if (splitSegments.length <= 1 || seg.removed) return;
-                              if (!isSelected && e.pointerType !== 'mouse') return;
                               e.stopPropagation();
                               try {
                                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -7686,13 +7951,19 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                 standbyPreloadRef.current = null;
 
                                 const startClientX = e.clientX;
+                                const startScrollLeft = splitTimelineRef.current?.scrollLeft ?? 0;
                                 const frozenPx = splitPxPerSec;
                                 const initialSegments = splitSegments;
                                 const initialEnd = seg.sourceEnd;
                                 const fixedStart = seg.sourceStart;
-                                const maxAllowedEnd = seg.maxSourceDuration || Math.max(initialEnd, 10);
+                                const isImageSeg = seg.mediaType === 'image';
+                                const maxAllowedEnd = isImageSeg
+                                  ? MAX_IMAGE_CLIP_SEC
+                                  : seg.maxSourceDuration || Math.max(initialEnd, 10);
                                 const segGlobalStart = seg.globalStart;
                                 let latestEnd = initialEnd;
+                                let latestClientX = startClientX;
+                                let edgeScrollRaf = 0;
 
                                 setActiveTrimDrag({
                                   segId: seg.id,
@@ -7705,11 +7976,17 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                 });
                                 previewClipAt(initialEnd);
 
-                                const onMove = (ev: PointerEvent) => {
-                                  const dx = ev.clientX - startClientX;
+                                const applyEndAtClientX = (clientX: number) => {
+                                  const scrollDelta =
+                                    (splitTimelineRef.current?.scrollLeft ?? startScrollLeft) -
+                                    startScrollLeft;
+                                  const dx = clientX - startClientX + scrollDelta;
                                   const nextEnd = Math.min(
                                     maxAllowedEnd,
-                                    Math.max(fixedStart + 0.3, Number((initialEnd + dx / frozenPx).toFixed(2)))
+                                    Math.max(
+                                      fixedStart + 0.3,
+                                      Number((initialEnd + dx / frozenPx).toFixed(2))
+                                    )
                                   );
                                   if (nextEnd === latestEnd) return;
                                   latestEnd = nextEnd;
@@ -7720,7 +7997,29 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                   previewClipAt(nextEnd);
                                 };
 
+                                const pumpEdgeScroll = () => {
+                                  const tl = splitTimelineRef.current;
+                                  if (tl) {
+                                    const rect = tl.getBoundingClientRect();
+                                    if (latestClientX > rect.right - 38) {
+                                      tl.scrollLeft += 10;
+                                      applyEndAtClientX(latestClientX);
+                                    } else if (latestClientX < rect.left + 38 && tl.scrollLeft > 0) {
+                                      tl.scrollLeft = Math.max(0, tl.scrollLeft - 10);
+                                      applyEndAtClientX(latestClientX);
+                                    }
+                                  }
+                                  edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+                                };
+                                edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+
+                                const onMove = (ev: PointerEvent) => {
+                                  latestClientX = ev.clientX;
+                                  applyEndAtClientX(ev.clientX);
+                                };
+
                                 const onUp = () => {
+                                  if (edgeScrollRaf) window.cancelAnimationFrame(edgeScrollRaf);
                                   window.removeEventListener('pointermove', onMove);
                                   window.removeEventListener('pointerup', onUp);
                                   window.removeEventListener('pointercancel', onUp);
@@ -7729,18 +8028,26 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
 
                                   if (Math.abs(latestEnd - initialEnd) >= 0.05) {
                                     const nextSegments = initialSegments.map((item) =>
-                                      item.id === seg.id ? { ...item, sourceEnd: latestEnd } : item
+                                      item.id === seg.id
+                                        ? {
+                                            ...item,
+                                            sourceEnd: latestEnd,
+                                            maxSourceDuration: isImageSeg
+                                              ? Math.max(MAX_IMAGE_CLIP_SEC, latestEnd)
+                                              : item.maxSourceDuration,
+                                          }
+                                        : item
                                     );
                                     const newSegEndGlobal = segGlobalStart + (latestEnd - fixedStart);
                                     setSplitUndoStack((prev) => [
-                                        ...prev.slice(-19),
-                                        {
-                                          video: initialSegments,
-                                          audio: splitAudioSegments,
-                                          text: splitTextOverlays,
-                                          overlays: splitOverlays,
-                                        },
-                                      ]);
+                                      ...prev.slice(-19),
+                                      {
+                                        video: initialSegments,
+                                        audio: splitAudioSegments,
+                                        text: splitTextOverlays,
+                                        overlays: splitOverlays,
+                                      },
+                                    ]);
                                     setSplitRedoStack([]);
                                     setSplitSegments(nextSegments);
                                     setCurrentTime(newSegEndGlobal);
@@ -7756,7 +8063,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                 window.addEventListener('pointercancel', onUp);
                               }}
                               className="absolute top-0 bottom-0 w-8 flex items-center justify-center cursor-ew-resize touch-none z-30 select-none"
-                              title="Touch and pull to trim clip end"
+                              title="Touch and pull to trim or extend duration"
                             >
                               <div className="w-5 h-full rounded-r-lg bg-white text-slate-950 flex items-center justify-center shadow-lg pointer-events-none">
                                 <ChevronRight className="w-4 h-4 stroke-[3]" />
@@ -8627,7 +8934,6 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                             <button
                               type="button"
                               onPointerDown={(e) => {
-                                if (!isSelected && e.pointerType !== 'mouse') return;
                                 e.stopPropagation();
                                 try {
                                   e.currentTarget.setPointerCapture(e.pointerId);
@@ -8635,15 +8941,21 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                   // ignore capture unsupported
                                 }
                                 const startClientX = e.clientX;
+                                const startScrollLeft = splitTimelineRef.current?.scrollLeft ?? 0;
                                 const frozenPx = splitPxPerSec;
                                 const initialOverlays = splitOverlays;
                                 const initTlStart = ov.timelineStart;
                                 const ovDur = Math.max(0.1, ov.sourceEnd - ov.sourceStart);
                                 let latestTlStart = initTlStart;
+                                let latestClientX = startClientX;
                                 let moved = false;
+                                let edgeScrollRaf = 0;
 
-                                const onMove = (ev: PointerEvent) => {
-                                  const dx = ev.clientX - startClientX;
+                                const applyMoveAtClientX = (clientX: number) => {
+                                  const scrollDelta =
+                                    (splitTimelineRef.current?.scrollLeft ?? startScrollLeft) -
+                                    startScrollLeft;
+                                  const dx = clientX - startClientX + scrollDelta;
                                   if (!moved && Math.abs(dx) < 5) return;
                                   if (!moved) {
                                     moved = true;
@@ -8676,7 +8988,29 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                   syncOverlaysToTime(trimBoundsRef.current.currentTime, false);
                                 };
 
+                                const pumpEdgeScroll = () => {
+                                  if (moved && splitTimelineRef.current) {
+                                    const tl = splitTimelineRef.current;
+                                    const rect = tl.getBoundingClientRect();
+                                    if (latestClientX > rect.right - 36) {
+                                      tl.scrollLeft += 10;
+                                      applyMoveAtClientX(latestClientX);
+                                    } else if (latestClientX < rect.left + 36 && tl.scrollLeft > 0) {
+                                      tl.scrollLeft = Math.max(0, tl.scrollLeft - 10);
+                                      applyMoveAtClientX(latestClientX);
+                                    }
+                                  }
+                                  edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+                                };
+                                edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+
+                                const onMove = (ev: PointerEvent) => {
+                                  latestClientX = ev.clientX;
+                                  applyMoveAtClientX(ev.clientX);
+                                };
+
                                 const onUp = () => {
+                                  if (edgeScrollRaf) window.cancelAnimationFrame(edgeScrollRaf);
                                   window.removeEventListener('pointermove', onMove);
                                   window.removeEventListener('pointerup', onUp);
                                   window.removeEventListener('pointercancel', onUp);
@@ -8720,12 +9054,12 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                 setSelectedTrackType('overlay');
                                 setSelectedOverlayId(ov.id);
                               }}
-                              className={`relative w-full h-full overflow-hidden rounded-lg flex items-center ${
+                              className={`relative w-full h-full overflow-hidden rounded-lg flex items-center touch-none cursor-grab active:cursor-grabbing ${
                                 isSelected
-                                  ? 'bg-violet-950/90 touch-none cursor-grab active:cursor-grabbing'
-                                  : 'bg-violet-950/75 border border-violet-400/45 cursor-pointer'
+                                  ? 'bg-violet-950/90'
+                                  : 'bg-violet-950/75 border border-violet-400/45'
                               }`}
-                              title="Drag along line to move · pull < or > handles to trim"
+                              title="Drag along line to move · pull < or > handles to resize duration"
                             >
                               {ov.mediaType === 'image' ? (
                                 <div className="absolute inset-0 flex opacity-65">
@@ -8961,14 +9295,19 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                   isUserScrubbingTimelineRef.current = true;
 
                                   const startClientX = e.clientX;
+                                  const startScrollLeft = splitTimelineRef.current?.scrollLeft ?? 0;
                                   const frozenPx = splitPxPerSec;
                                   const initialOverlays = splitOverlays;
                                   const fixedTlStart = ov.timelineStart;
                                   const fixedSrcStart = ov.sourceStart;
                                   const initialSrcEnd = ov.sourceEnd;
-                                  const maxAllowedEnd =
-                                    ov.maxSourceDuration || Math.max(initialSrcEnd, 10);
+                                  const isImageOv = ov.mediaType === 'image';
+                                  const maxAllowedEnd = isImageOv
+                                    ? MAX_IMAGE_CLIP_SEC
+                                    : ov.maxSourceDuration || Math.max(initialSrcEnd, 10);
                                   let latestSrcEnd = initialSrcEnd;
+                                  let latestClientX = startClientX;
+                                  let edgeScrollRaf = 0;
 
                                   setActiveOverlayTrimDrag({
                                     id: ov.id,
@@ -8982,8 +9321,11 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                     frozenPxPerSec: frozenPx,
                                   });
 
-                                  const onMove = (ev: PointerEvent) => {
-                                    const dx = ev.clientX - startClientX;
+                                  const applyOvEndAtClientX = (clientX: number) => {
+                                    const scrollDelta =
+                                      (splitTimelineRef.current?.scrollLeft ?? startScrollLeft) -
+                                      startScrollLeft;
+                                    const dx = clientX - startClientX + scrollDelta;
                                     const nextEnd = Math.min(
                                       maxAllowedEnd,
                                       Math.max(
@@ -8998,7 +9340,29 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                     );
                                   };
 
+                                  const pumpEdgeScroll = () => {
+                                    const tl = splitTimelineRef.current;
+                                    if (tl) {
+                                      const rect = tl.getBoundingClientRect();
+                                      if (latestClientX > rect.right - 38) {
+                                        tl.scrollLeft += 10;
+                                        applyOvEndAtClientX(latestClientX);
+                                      } else if (latestClientX < rect.left + 38 && tl.scrollLeft > 0) {
+                                        tl.scrollLeft = Math.max(0, tl.scrollLeft - 10);
+                                        applyOvEndAtClientX(latestClientX);
+                                      }
+                                    }
+                                    edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+                                  };
+                                  edgeScrollRaf = window.requestAnimationFrame(pumpEdgeScroll);
+
+                                  const onMove = (ev: PointerEvent) => {
+                                    latestClientX = ev.clientX;
+                                    applyOvEndAtClientX(ev.clientX);
+                                  };
+
                                   const onUp = () => {
+                                    if (edgeScrollRaf) window.cancelAnimationFrame(edgeScrollRaf);
                                     window.removeEventListener('pointermove', onMove);
                                     window.removeEventListener('pointerup', onUp);
                                     window.removeEventListener('pointercancel', onUp);
@@ -9008,7 +9372,13 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                     if (Math.abs(latestSrcEnd - initialSrcEnd) >= 0.05) {
                                       const nextOverlays = initialOverlays.map((item) =>
                                         item.id === ov.id
-                                          ? { ...item, sourceEnd: latestSrcEnd }
+                                          ? {
+                                              ...item,
+                                              sourceEnd: latestSrcEnd,
+                                              maxSourceDuration: isImageOv
+                                                ? Math.max(MAX_IMAGE_CLIP_SEC, latestSrcEnd)
+                                                : item.maxSourceDuration,
+                                            }
                                           : item
                                       );
                                       setSplitUndoStack((prev) => [
@@ -9039,7 +9409,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                                   window.addEventListener('pointercancel', onUp);
                                 }}
                                 className="absolute top-0 bottom-0 w-8 flex items-center justify-center cursor-ew-resize touch-none z-30 select-none"
-                                title="Touch and pull to trim overlay end"
+                                title="Touch and pull to trim or extend overlay duration"
                               >
                                 <div className="w-5 h-full rounded-r-lg bg-white text-slate-950 flex items-center justify-center shadow-lg pointer-events-none">
                                   <ChevronRight className="w-4 h-4 stroke-[3]" />
@@ -9118,7 +9488,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
               </div>
             )}
 
-            {/* Bottom Tool Dock: Split, Remove, Audio, Text, Overlay */}
+            {/* Bottom Tool Dock: Split, Remove, Move/Overlay/Match Audio, Audio, Text, Overlay */}
             {(() => {
               const activeSeg =
                 splitSegments.find((s) => s.id === selectedSplitSegId) ||
@@ -9130,6 +9500,32 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                 selectedTrackType === 'text' && splitTextOverlays.length > 0;
               const isOverlayTrackSelected =
                 selectedTrackType === 'overlay' && splitOverlays.length > 0;
+              const isVideoClipSelected =
+                !isAudioTrackSelected &&
+                !isTextTrackSelected &&
+                !isOverlayTrackSelected &&
+                Boolean(activeSeg);
+              const selectedMainIdx = activeSeg
+                ? splitSegments.findIndex((s) => s.id === activeSeg.id)
+                : -1;
+              const selectedOv = isOverlayTrackSelected
+                ? splitOverlays.find((o) => o.id === selectedOverlayId) || splitOverlays[0]
+                : null;
+              const canMoveMainLeft = isVideoClipSelected && splitSegments.length > 1 && selectedMainIdx > 0;
+              const canMoveMainRight =
+                isVideoClipSelected &&
+                splitSegments.length > 1 &&
+                selectedMainIdx >= 0 &&
+                selectedMainIdx < splitSegments.length - 1;
+              const canConvertMainPhotoToOverlay =
+                isVideoClipSelected &&
+                activeSeg?.mediaType === 'image' &&
+                !activeSeg.removed;
+              const canMatchPhotoToAudio =
+                totalAudioDuration > 0.3 &&
+                ((isVideoClipSelected && activeSeg?.mediaType === 'image' && !activeSeg.removed) ||
+                  (isOverlayTrackSelected && selectedOv?.mediaType === 'image'));
+
               const isSelectedRemoved =
                 !isAudioTrackSelected &&
                 !isTextTrackSelected &&
@@ -9143,29 +9539,126 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                 : isTextTrackSelected
                 ? splitTextOverlays.length > 0
                 : isSelectedRemoved || keptCount > 1;
-              const hasTrimmedHandles = splitSegments.some(
-                (s) => s.sourceStart > 0.05 || s.sourceEnd < s.maxSourceDuration - 0.05
-              );
-              const hasAnyEdits =
-                splitSegments.some((s) => s.removed) ||
-                splitSegments.length > 1 ||
-                splitSegments.some((s) => s.mediaType === 'image' || s.sourceUri !== currentVideo?.uri) ||
-                hasTrimmedHandles ||
-                Boolean(splitCustomAudio) ||
-                splitAudioSegments.length > 0 ||
-                isMuted ||
-                splitTextOverlays.length > 0 ||
-                splitOverlays.length > 0 ||
-                isCropModified(mainVideoCrop);
+
+              const moveSelectedMainSegment = (dir: -1 | 1) => {
+                if (selectedMainIdx < 0) return;
+                const targetIdx = selectedMainIdx + dir;
+                if (targetIdx < 0 || targetIdx >= splitSegments.length) return;
+                const reordered = [...splitSegments];
+                const [picked] = reordered.splice(selectedMainIdx, 1);
+                reordered.splice(targetIdx, 0, picked);
+                let nextCursor = 0;
+                for (let i = 0; i < targetIdx; i++) {
+                  nextCursor += Math.max(0.1, reordered[i].sourceEnd - reordered[i].sourceStart);
+                }
+                commitTimelineState(reordered, splitAudioSegments, picked.id, undefined, 'video');
+                seekSplitTimelineTo(nextCursor, false);
+              };
+
+              const convertSelectedPhotoToOverlay = () => {
+                if (!activeSeg || activeSeg.mediaType !== 'image') return;
+                const mappedSeg = mappedSplitSegments.find((m) => m.id === activeSeg.id);
+                const tlStart = mappedSeg ? mappedSeg.globalStart : 0;
+                const clipDur = Math.max(0.5, activeSeg.sourceEnd - activeSeg.sourceStart);
+                const newOverlay: TimelineOverlayItem = {
+                  id: `ov-img-${Date.now()}`,
+                  mediaType: 'image',
+                  title: activeSeg.title || 'Photo',
+                  sourceUrl: activeSeg.sourceUrl,
+                  sourceUri: activeSeg.sourceUri,
+                  thumbnailUrl: activeSeg.thumbnailUrl || activeSeg.sourceUrl,
+                  sourceStart: 0,
+                  sourceEnd: clipDur,
+                  maxSourceDuration: MAX_IMAGE_CLIP_SEC,
+                  timelineStart: Number(tlStart.toFixed(2)),
+                  x: 0.5,
+                  y: 0.5,
+                  scale: 0.65,
+                  rotation: 0,
+                  muted: true,
+                };
+                const remaining = splitSegments.filter((s) => s.id !== activeSeg.id);
+                const nextVideoSegs =
+                  remaining.length > 0
+                    ? remaining
+                    : [
+                        {
+                          id: `seg-bg-${Date.now()}`,
+                          mediaType: 'image' as const,
+                          title: 'Canvas',
+                          sourceUrl: BLACK_CANVAS_DATA_URL,
+                          sourceUri: BLACK_CANVAS_DATA_URL,
+                          sourceDisplayName: 'canvas.png',
+                          thumbnailUrl: BLACK_CANVAS_DATA_URL,
+                          sourceStart: 0,
+                          sourceEnd: Math.max(clipDur, totalAudioDuration || 5),
+                          maxSourceDuration: MAX_IMAGE_CLIP_SEC,
+                          removed: false,
+                        },
+                      ];
+                const nextOverlays = [...splitOverlays, newOverlay];
+                commitTimelineState(
+                  nextVideoSegs,
+                  splitAudioSegments,
+                  nextVideoSegs[0]?.id || null,
+                  undefined,
+                  'overlay',
+                  undefined,
+                  undefined,
+                  nextOverlays,
+                  newOverlay.id
+                );
+                setEditStatusMessage('Photo moved to Overlay · Drag anywhere on video or timeline');
+              };
+
+              const matchSelectedPhotoToAudio = () => {
+                if (totalAudioDuration <= 0.3) return;
+                if (isOverlayTrackSelected && selectedOv?.mediaType === 'image') {
+                  const desiredDur = Math.max(0.5, totalAudioDuration - selectedOv.timelineStart);
+                  const nextEnd = Number((selectedOv.sourceStart + desiredDur).toFixed(2));
+                  const nextOverlays = splitOverlays.map((o) =>
+                    o.id === selectedOv.id
+                      ? { ...o, sourceEnd: nextEnd, maxSourceDuration: Math.max(MAX_IMAGE_CLIP_SEC, nextEnd) }
+                      : o
+                  );
+                  commitTimelineState(
+                    splitSegments,
+                    splitAudioSegments,
+                    undefined,
+                    undefined,
+                    'overlay',
+                    undefined,
+                    undefined,
+                    nextOverlays,
+                    selectedOv.id
+                  );
+                  setEditStatusMessage('Photo length matched to audio');
+                  return;
+                }
+                if (isVideoClipSelected && activeSeg?.mediaType === 'image') {
+                  const otherDur = splitSegments
+                    .filter((s) => s.id !== activeSeg.id && !s.removed)
+                    .reduce((acc, s) => acc + Math.max(0.1, s.sourceEnd - s.sourceStart), 0);
+                  const desiredDur = Math.max(0.5, totalAudioDuration - otherDur);
+                  const nextEnd = Number((activeSeg.sourceStart + desiredDur).toFixed(2));
+                  const nextSegs = splitSegments.map((s) =>
+                    s.id === activeSeg.id
+                      ? { ...s, sourceEnd: nextEnd, maxSourceDuration: Math.max(MAX_IMAGE_CLIP_SEC, nextEnd) }
+                      : s
+                  );
+                  commitTimelineState(nextSegs, splitAudioSegments, activeSeg.id, undefined, 'video');
+                  setEditStatusMessage('Photo length matched to audio');
+                }
+              };
 
               return (
-                <div className="px-2 sm:px-3 flex items-center justify-center gap-1.5 sm:gap-2.5 overflow-x-auto no-scrollbar">
+                <div className="px-2 sm:px-3 flex items-center justify-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar">
                   <button
                     type="button"
                     data-keep-selection="true"
                     onClick={handleSplitAtPlayhead}
                     disabled={isProcessingEdit}
-                    className="min-w-[54px] sm:min-w-[64px] h-[56px] px-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-white flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40"
+                    className="min-w-[52px] sm:min-w-[62px] h-[56px] px-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-white flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40"
                     title={
                       isOverlayTrackSelected
                         ? 'Split overlay at white playhead line'
@@ -9185,7 +9678,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                     data-keep-selection="true"
                     onClick={handleToggleRemoveSelectedSegment}
                     disabled={isProcessingEdit || !canRemoveSelected}
-                    className={`min-w-[54px] sm:min-w-[64px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-35 ${
+                    className={`min-w-[52px] sm:min-w-[62px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-35 ${
                       isSelectedRemoved
                         ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                         : 'bg-red-500/15 hover:bg-red-500/25 border-red-400/30 text-red-200'
@@ -9215,12 +9708,68 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                     )}
                   </button>
 
+                  {canMoveMainLeft && (
+                    <button
+                      type="button"
+                      data-keep-selection="true"
+                      onClick={() => moveSelectedMainSegment(-1)}
+                      disabled={isProcessingEdit}
+                      className="min-w-[52px] h-[56px] px-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white flex flex-col items-center justify-center gap-1 cursor-pointer shrink-0"
+                      title="Move clip earlier on timeline"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span className="text-[11px] font-medium whitespace-nowrap">Move ◀</span>
+                    </button>
+                  )}
+
+                  {canMoveMainRight && (
+                    <button
+                      type="button"
+                      data-keep-selection="true"
+                      onClick={() => moveSelectedMainSegment(1)}
+                      disabled={isProcessingEdit}
+                      className="min-w-[52px] h-[56px] px-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white flex flex-col items-center justify-center gap-1 cursor-pointer shrink-0"
+                      title="Move clip later on timeline"
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                      <span className="text-[11px] font-medium whitespace-nowrap">▶ Move</span>
+                    </button>
+                  )}
+
+                  {canConvertMainPhotoToOverlay && (
+                    <button
+                      type="button"
+                      data-keep-selection="true"
+                      onClick={convertSelectedPhotoToOverlay}
+                      disabled={isProcessingEdit}
+                      className="min-w-[56px] h-[56px] px-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/45 text-violet-200 flex flex-col items-center justify-center gap-1 cursor-pointer shrink-0"
+                      title="Move photo freely on screen and anywhere along timeline"
+                    >
+                      <Layers className="w-4 h-4" />
+                      <span className="text-[11px] font-medium whitespace-nowrap">Move Free</span>
+                    </button>
+                  )}
+
+                  {canMatchPhotoToAudio && (
+                    <button
+                      type="button"
+                      data-keep-selection="true"
+                      onClick={matchSelectedPhotoToAudio}
+                      disabled={isProcessingEdit}
+                      className="min-w-[60px] h-[56px] px-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 flex flex-col items-center justify-center gap-1 cursor-pointer shrink-0"
+                      title="Extend photo duration to match full audio length"
+                    >
+                      <Music className="w-4 h-4" />
+                      <span className="text-[11px] font-medium whitespace-nowrap">Match Audio</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     data-keep-selection="true"
                     onClick={() => void openAudioPickerModal()}
                     disabled={isProcessingEdit}
-                    className={`min-w-[54px] sm:min-w-[64px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
+                    className={`min-w-[52px] sm:min-w-[62px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
                       splitCustomAudio
                         ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                         : 'bg-white/10 hover:bg-white/15 border-white/10 text-white'
@@ -9236,7 +9785,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                     data-keep-selection="true"
                     onClick={() => openAddTextEditor()}
                     disabled={isProcessingEdit}
-                    className={`min-w-[54px] sm:min-w-[64px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
+                    className={`min-w-[52px] sm:min-w-[62px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
                       splitTextOverlays.length > 0
                         ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
                         : 'bg-white/10 hover:bg-white/15 border-white/10 text-white'
@@ -9252,7 +9801,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                     data-keep-selection="true"
                     onClick={openOverlayPickerModal}
                     disabled={isProcessingEdit}
-                    className={`min-w-[54px] sm:min-w-[64px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
+                    className={`min-w-[52px] sm:min-w-[62px] h-[56px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors shrink-0 disabled:opacity-40 ${
                       splitOverlays.length > 0
                         ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
                         : 'bg-white/10 hover:bg-white/15 border-white/10 text-white'
@@ -9672,57 +10221,65 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
           </div>
         )}
 
-        {/* Full-Screen Modal Pickers inside Split Studio: Audio / Phone Videos / Phone Images / Overlay */}
-        {activeSplitPicker !== 'none' && (
-          <div className="absolute inset-0 z-40 bg-black/95 backdrop-blur-md flex flex-col overflow-hidden">
-            <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setActiveSplitPicker('none')}
-                  className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0"
-                  aria-label="Close Picker"
-                >
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-                <h3 className="text-sm sm:text-base font-bold text-white truncate">
-                  {activeSplitPicker === 'audio'
-                    ? 'Add / Replace Audio'
-                    : activeSplitPicker === 'video'
-                    ? 'Add Video from Phone'
-                    : activeSplitPicker === 'overlay'
-                    ? 'Add Overlay'
-                    : 'Add Image from Phone'}
-                </h3>
-              </div>
+        {/* Placeholder anchor: picker modal renders outside hidden player container below */}
+      </div>
 
+      {/* Full-Screen Modal Pickers inside Split Studio / Photo Video Launcher */}
+      {activeSplitPicker !== 'none' && (
+        <div className="fixed inset-0 z-[60] bg-black/95 backdrop-blur-md flex flex-col overflow-hidden">
+          <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">
+            <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
-                onClick={() => {
-                  if (activeSplitPicker === 'audio') splitAudioUploadInputRef.current?.click();
-                  else if (activeSplitPicker === 'video') splitAddVideoInputRef.current?.click();
-                  else if (activeSplitPicker === 'overlay') {
-                    if (overlayPickerTab === 'video') splitOverlayVideoInputRef.current?.click();
-                    else splitOverlayImageInputRef.current?.click();
-                  } else splitAddImageInputRef.current?.click();
-                }}
-                disabled={isPreparingSplitMedia}
-                className="min-h-[44px] px-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+                onClick={() => setActiveSplitPicker('none')}
+                className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0"
+                aria-label="Close Picker"
               >
-                <Upload className="w-4 h-4 shrink-0" />
-                <span>
-                  {activeSplitPicker === 'audio'
-                    ? 'Upload Audio'
-                    : activeSplitPicker === 'video'
-                    ? 'Upload Video'
-                    : activeSplitPicker === 'overlay'
-                    ? overlayPickerTab === 'video'
-                      ? 'Upload Video'
-                      : 'Upload Photo'
-                    : 'Upload Image'}
-                </span>
+                <ChevronLeft className="w-5 h-5" />
               </button>
+              <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                {activeSplitPicker === 'audio'
+                  ? 'Add / Replace Audio'
+                  : activeSplitPicker === 'video'
+                  ? 'Add Video from Phone'
+                  : activeSplitPicker === 'overlay'
+                  ? 'Add Overlay'
+                  : activeSplitPicker === 'photo_start'
+                  ? 'Create Video from Photo'
+                  : 'Add Image from Phone'}
+              </h3>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (activeSplitPicker === 'audio') splitAudioUploadInputRef.current?.click();
+                else if (activeSplitPicker === 'video') splitAddVideoInputRef.current?.click();
+                else if (activeSplitPicker === 'photo_start') photoOnlyUploadInputRef.current?.click();
+                else if (activeSplitPicker === 'overlay') {
+                  if (overlayPickerTab === 'video') splitOverlayVideoInputRef.current?.click();
+                  else splitOverlayImageInputRef.current?.click();
+                } else splitAddImageInputRef.current?.click();
+              }}
+              disabled={isPreparingSplitMedia}
+              className="min-h-[44px] px-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+            >
+              <Upload className="w-4 h-4 shrink-0" />
+              <span>
+                {activeSplitPicker === 'audio'
+                  ? 'Upload Audio'
+                  : activeSplitPicker === 'video'
+                  ? 'Upload Video'
+                  : activeSplitPicker === 'photo_start'
+                  ? 'Upload Photo'
+                  : activeSplitPicker === 'overlay'
+                  ? overlayPickerTab === 'video'
+                    ? 'Upload Video'
+                    : 'Upload Photo'
+                  : 'Upload Image'}
+              </span>
+            </button>
+          </div>
 
             {/* Overlay Tab Toggle (Overlay Video / Overlay Photo) */}
             {activeSplitPicker === 'overlay' && (
@@ -9906,7 +10463,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                 </>
               )}
 
-              {activeSplitPicker === 'image' && (
+              {(activeSplitPicker === 'image' || activeSplitPicker === 'photo_start') && (
                 <>
                   {imagePermissionDenied ? (
                     <div className="py-10 text-center space-y-3">
@@ -9932,7 +10489,9 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                     <div className="py-12 text-center space-y-3">
                       <ImageIcon className="w-10 h-10 text-slate-600 mx-auto" />
                       <p className="text-sm font-semibold text-slate-300">
-                        No images found · Tap Upload Image above
+                        {activeSplitPicker === 'photo_start'
+                          ? 'No photos found · Tap Upload Photo above'
+                          : 'No images found · Tap Upload Image above'}
                       </p>
                     </div>
                   ) : (
@@ -9941,7 +10500,11 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
                         <ImageThumbnailCard
                           key={`img-${img.id}`}
                           image={img}
-                          onSelect={(selected) => void appendImageToTimeline(selected)}
+                          onSelect={(selected) =>
+                            activeSplitPicker === 'photo_start'
+                              ? void startSplitWithPhoto(selected)
+                              : void appendImageToTimeline(selected)
+                          }
                         />
                       ))}
                     </div>
@@ -10033,8 +10596,7 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
               )}
             </div>
           </div>
-        )}
-      </div>
+      )}
 
       {playAsAudioVideo && (
         <VideoPlayAsAudioBar
@@ -10069,7 +10631,16 @@ export const StandaloneVideoPlayer: React.FC<StandaloneVideoPlayerProps> = ({
               </div>
             </div>
 
-            <div className="shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={openPhotoStartModal}
+                className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-950 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="Create a video starting from a photo + audio"
+              >
+                <ImageIcon className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                <span>Photo Video</span>
+              </button>
               {isNativeAndroid() ? (
                 <button
                   type="button"

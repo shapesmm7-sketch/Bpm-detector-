@@ -803,6 +803,18 @@ export async function composeSplitTimelineBlob(
       }
     }
 
+    if (tempVideo.readyState < 2) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 1500);
+        const done = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        tempVideo.addEventListener('loadeddata', done, { once: true });
+        tempVideo.addEventListener('canplay', done, { once: true });
+      });
+    }
+
     if (clip.sourceStart > 0.02) {
       await new Promise<void>((resolve) => {
         const seekTimeout = window.setTimeout(resolve, 1500);
@@ -820,9 +832,49 @@ export async function composeSplitTimelineBlob(
   let pendingVideoPromise: Promise<PreparedExportVideo> | null =
     activeClips[0]?.mediaType === 'video' ? prepareVideoForExport(activeClips[0]) : null;
 
+  let firstPreparedVideo: PreparedExportVideo | null = null;
   if (pendingVideoPromise) {
-    await pendingVideoPromise;
+    firstPreparedVideo = await pendingVideoPromise;
+    pendingVideoPromise = Promise.resolve(firstPreparedVideo);
   }
+
+  // Paint frame 0 (main clip + overlays + text) BEFORE starting MediaRecorder so keyframe 0 is never black
+  if (activeClips[0]?.mediaType === 'image') {
+    const firstImg =
+      preloadedImages.get(activeClips[0].sourceUrl) ||
+      (await loadHtmlImage(activeClips[0].sourceUrl));
+    drawContainedFrame(
+      ctx,
+      firstImg,
+      firstImg.naturalWidth || canvasWidth,
+      firstImg.naturalHeight || canvasHeight,
+      canvasWidth,
+      canvasHeight,
+      cropRect
+    );
+  } else if (firstPreparedVideo) {
+    drawContainedFrame(
+      ctx,
+      firstPreparedVideo.video,
+      firstPreparedVideo.vw,
+      firstPreparedVideo.vh,
+      canvasWidth,
+      canvasHeight,
+      cropRect
+    );
+  }
+  syncOverlayVideosAtTime(0);
+  drawMediaOverlays(
+    ctx,
+    activeOverlays,
+    preloadedImages,
+    preparedOverlayVideos,
+    0,
+    canvasWidth,
+    canvasHeight
+  );
+  drawTextOverlays(ctx, options.textOverlays, 0, canvasWidth, canvasHeight);
+  await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
 
   recorder.start(250);
   options.onProgress?.(2);
@@ -902,6 +954,26 @@ export async function composeSplitTimelineBlob(
           pendingVideoPromise = prepareVideoForExport(nextClip);
         }
         const img = preloadedImages.get(clip.sourceUrl) || (await loadHtmlImage(clip.sourceUrl));
+        drawContainedFrame(
+          ctx,
+          img,
+          img.naturalWidth || canvasWidth,
+          img.naturalHeight || canvasHeight,
+          canvasWidth,
+          canvasHeight,
+          cropRect
+        );
+        syncOverlayVideosAtTime(completedTimelineSec);
+        drawMediaOverlays(
+          ctx,
+          activeOverlays,
+          preloadedImages,
+          preparedOverlayVideos,
+          completedTimelineSec,
+          canvasWidth,
+          canvasHeight
+        );
+        drawTextOverlays(ctx, options.textOverlays, completedTimelineSec, canvasWidth, canvasHeight);
         const customAudioNodes = startCustomAudioSlices(completedTimelineSec, clipDurationSec);
 
         await new Promise<void>((resolve) => {

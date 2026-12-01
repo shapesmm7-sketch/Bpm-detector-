@@ -128,6 +128,84 @@ public final class AudioArtworkHelper {
         return result;
     }
 
+    public static File updateCachedArtwork(
+        Context context,
+        String id,
+        String uriString,
+        byte[] jpegBytes,
+        boolean removeArtwork
+    ) {
+        if (context == null) return null;
+        String rawKey = (id != null && !id.isEmpty())
+            ? id
+            : (uriString != null && !uriString.isEmpty() ? String.valueOf(uriString.hashCode()) : "");
+        if (rawKey.isEmpty()) return null;
+        String safeId = rawKey.replaceAll("[^a-zA-Z0-9_-]", "_");
+
+        File thumbDir = new File(context.getCacheDir(), "audio_thumbs");
+        if (!thumbDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            thumbDir.mkdirs();
+        }
+
+        File embeddedCache = new File(thumbDir, "a_v4_e_" + safeId + ".jpg");
+        File generatedCache = new File(thumbDir, "a_v4_g_" + safeId + ".jpg");
+        if (embeddedCache.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            embeddedCache.delete();
+        }
+        if (generatedCache.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            generatedCache.delete();
+        }
+
+        if (removeArtwork || jpegBytes == null || jpegBytes.length == 0) {
+            return null;
+        }
+
+        Bitmap decoded = null;
+        Bitmap scaled = null;
+        try {
+            decoded = decodeScaledByteArray(jpegBytes, ART_SIZE_PX);
+            if (decoded == null) return null;
+            Bitmap toSave = decoded;
+            int w = decoded.getWidth();
+            int h = decoded.getHeight();
+            if (w > ART_SIZE_PX || h > ART_SIZE_PX) {
+                float scale = Math.min((float) ART_SIZE_PX / Math.max(1, w), (float) ART_SIZE_PX / Math.max(1, h));
+                scaled = Bitmap.createScaledBitmap(
+                    decoded,
+                    Math.max(1, Math.round(w * scale)),
+                    Math.max(1, Math.round(h * scale)),
+                    true
+                );
+                toSave = scaled;
+            }
+            File tmpFile = new File(thumbDir, "tmp_" + safeId + "_" + System.nanoTime() + ".jpg");
+            try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                toSave.compress(Bitmap.CompressFormat.JPEG, 88, out);
+                out.flush();
+            }
+            if (!tmpFile.renameTo(embeddedCache)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+            if (embeddedCache.exists() && embeddedCache.length() > 0) {
+                return embeddedCache;
+            }
+        } catch (Exception ignored) {
+            // ignore cache write failure
+        } finally {
+            if (scaled != null && scaled != decoded && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (decoded != null && !decoded.isRecycled()) {
+                decoded.recycle();
+            }
+        }
+        return null;
+    }
+
     public static Bitmap loadBitmapForNotification(
         Context context,
         String id,

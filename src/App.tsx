@@ -42,8 +42,7 @@ import {
   subscribePhoneIndexCache,
   syncCachedPhoneIndex,
 } from './utils/fileIndexCache';
-import { formatBytes } from './plugins/phoneManager';
-import { restoreSavedGmailAccounts } from './utils/emailAuthAndApi';
+import { PhoneManager, formatBytes } from './plugins/phoneManager';
 import audioPlayerCoverImg from './assets/images/audio_player_cover_1795509191552.jpg';
 import videoPlayerCoverImg from './assets/images/video_player_cover_1795509192224.jpg';
 
@@ -210,15 +209,50 @@ export default function App() {
     }
   }, [history]);
 
-  // Pre-scan & cache accessible device files + restore connected Gmail sessions once on app launch
+  // Load cached file index once on launch and run fast incremental delta check on open/resume
   useEffect(() => {
     const unsubIndex = subscribePhoneIndexCache((next) => {
       setPhoneSummary(next.summary);
     });
-    void syncCachedPhoneIndex(false);
-    void restoreSavedGmailAccounts();
+
+    let lastRefreshAt = Date.now();
+    const triggerAutoRefresh = () => {
+      const now = Date.now();
+      if (now - lastRefreshAt < 2500) return;
+      lastRefreshAt = now;
+      void syncCachedPhoneIndex('incremental');
+      window.dispatchEvent(new CustomEvent('movibe:media-refresh'));
+    };
+
+    void (async () => {
+      await syncCachedPhoneIndex('cached');
+      await syncCachedPhoneIndex('incremental');
+      window.dispatchEvent(new CustomEvent('movibe:media-refresh'));
+    })();
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      triggerAutoRefresh();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    let resumedHandle: { remove: () => Promise<void> } | null = null;
+    if (isNativeAndroid()) {
+      void PhoneManager.addListener('appResumed', () => {
+        triggerAutoRefresh();
+      }).then((h) => {
+        resumedHandle = h;
+      });
+    }
+
     return () => {
       unsubIndex();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      if (resumedHandle) {
+        void resumedHandle.remove();
+      }
     };
   }, []);
 
@@ -1469,8 +1503,8 @@ export default function App() {
                     <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs font-semibold text-amber-700 dark:text-amber-400">
                       <span>
                         {phoneSummary && phoneSummary.availableBytes > 0
-                          ? `${formatBytes(phoneSummary.availableBytes)} free · Open Storage, Gmail & Files`
-                          : 'Open Storage Analyzer, Gmail & File Manager'}
+                          ? `${formatBytes(phoneSummary.availableBytes)} free · Open Storage & Files`
+                          : 'Open Storage Analyzer & File Manager'}
                       </span>
                       <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5 shrink-0" />
                     </div>
@@ -1542,7 +1576,7 @@ export default function App() {
           />
         </div>
 
-        {/* Section 4: Phone Manager (Storage, Email, Files, Privacy) */}
+        {/* Section 4: Phone Manager (Storage, Files, Privacy) */}
         <div className={activeSection === 'phone-manager' ? 'block min-w-0' : 'hidden'}>
           <PhoneManagerSection isActiveTab={activeSection === 'phone-manager'} />
         </div>

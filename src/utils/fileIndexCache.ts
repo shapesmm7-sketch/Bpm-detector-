@@ -55,7 +55,10 @@ let cacheState: CachedPhoneIndexState = {
   duplicatesReady: false,
 };
 
+export type PhoneIndexSyncMode = 'cached' | 'incremental' | 'full';
+
 let inflightSyncPromise: Promise<CachedPhoneIndexState> | null = null;
+let inflightSyncMode: PhoneIndexSyncMode | null = null;
 const listeners = new Set<(state: CachedPhoneIndexState) => void>();
 
 function notifySubscribers() {
@@ -202,21 +205,52 @@ async function buildWebIndexState(): Promise<CachedPhoneIndexState> {
   return cacheState;
 }
 
+function normalizeSyncMode(modeOrForce: PhoneIndexSyncMode | boolean): PhoneIndexSyncMode {
+  if (modeOrForce === true) return 'full';
+  if (modeOrForce === false) return 'cached';
+  return modeOrForce;
+}
+
 /**
- * Performs a single deduplicated index scan across shared storage and caches every category,
- * large files, and duplicate groups both natively on disk/memory and in the JS store so opening
- * any folder or tool is instantaneous.
+ * Performs an index sync across shared storage using 3 modes:
+ * - 'cached': instant memory/disk cache load (only runs one-time full scan if no cache exists yet)
+ * - 'incremental': fast MediaStore + Downloads/Documents/WhatsApp delta sync keeping all existing old files
+ * - 'full': explicit full storage rescan (when user requests Refresh or permissions upgrade)
  */
-export async function syncCachedPhoneIndex(forceRefresh = false): Promise<CachedPhoneIndexState> {
-  if (!forceRefresh && cacheState.ready) {
+export async function syncCachedPhoneIndex(
+  modeOrForce: PhoneIndexSyncMode | boolean = 'cached'
+): Promise<CachedPhoneIndexState> {
+  const mode = normalizeSyncMode(modeOrForce);
+
+  if (mode === 'cached' && cacheState.ready) {
     return cacheState;
   }
-  if (inflightSyncPromise && !forceRefresh) {
-    return inflightSyncPromise;
+  if (inflightSyncPromise) {
+    if (
+      mode === 'cached' ||
+      inflightSyncMode === 'full' ||
+      inflightSyncMode === mode
+    ) {
+      return inflightSyncPromise;
+    }
   }
 
-  cacheState = { ...cacheState, isIndexing: true };
-  notifySubscribers();
+  const isInitialBuild = !cacheState.ready;
+  let indexingIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+  let settled = false;
+
+  if (isInitialBuild && mode !== 'cached') {
+    cacheState = { ...cacheState, isIndexing: true };
+    notifySubscribers();
+  } else if (isInitialBuild) {
+    // Wait briefly before showing "Indexing..." so fast disk-cache loads never flash a spinner
+    indexingIndicatorTimer = setTimeout(() => {
+      if (!settled && !cacheState.ready) {
+        cacheState = { ...cacheState, isIndexing: true };
+        notifySubscribers();
+      }
+    }, 300);
+  }
 
   const task = (async () => {
     try {
@@ -224,21 +258,30 @@ export async function syncCachedPhoneIndex(forceRefresh = false): Promise<Cached
         return await buildWebIndexState();
       }
       const res = await PhoneManager.syncAllFilesIndex({
-        forceRefresh,
+        forceRefresh: mode === 'full',
+        mode,
         categoryLimit: 2500,
       });
       return applyNativeCatalogResult(res);
     } catch {
-      cacheState = { ...cacheState, isIndexing: false };
-      notifySubscribers();
+      if (isInitialBuild && cacheState.isIndexing) {
+        cacheState = { ...cacheState, isIndexing: false };
+        notifySubscribers();
+      }
       return cacheState;
     } finally {
+      settled = true;
+      if (indexingIndicatorTimer) {
+        clearTimeout(indexingIndicatorTimer);
+      }
       if (inflightSyncPromise === task) {
         inflightSyncPromise = null;
+        inflightSyncMode = null;
       }
     }
   })();
 
   inflightSyncPromise = task;
+  inflightSyncMode = mode;
   return task;
 }

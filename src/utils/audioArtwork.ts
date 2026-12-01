@@ -39,6 +39,35 @@ export function getAudioTrackArtworkCacheKey(track: {
   return `meta:${track.title || ''}_${track.artist || ''}`;
 }
 
+export function invalidateAudioTrackArtworkCache(track: {
+  id?: string;
+  uri?: string;
+  title?: string;
+  artist?: string;
+}): void {
+  const key = getAudioTrackArtworkCacheKey(track);
+  artworkCache.delete(key);
+  inFlightRequests.delete(key);
+}
+
+export function updateAudioTrackArtworkCache(
+  track: {
+    id?: string;
+    uri?: string;
+    title?: string;
+    artist?: string;
+  },
+  url: string
+): void {
+  const key = getAudioTrackArtworkCacheKey(track);
+  inFlightRequests.delete(key);
+  if (url) {
+    artworkCache.set(key, url);
+  } else {
+    artworkCache.delete(key);
+  }
+}
+
 export function getGeneratedAudioArtworkUrl(
   title: string,
   artist?: string,

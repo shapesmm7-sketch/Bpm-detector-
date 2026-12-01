@@ -967,7 +967,11 @@ export const AudioAddLockInfoModal: React.FC<AddLockInfoModalProps> = ({
                       : 'Upload Artwork'}
                   </span>
                 </button>
-                {(artworkDataUrl || existingInfo?.artworkDataUrl) && !removeCustomArtwork && (
+                {(artworkDataUrl ||
+                  existingInfo?.artworkDataUrl ||
+                  song.hasEmbeddedArt ||
+                  Boolean(song.thumbnailUrl && song.thumbnailUrl.includes('a_v4_e_'))) &&
+                  !removeCustomArtwork && (
                   <button
                     type="button"
                     disabled={isCurrentlyLocked}

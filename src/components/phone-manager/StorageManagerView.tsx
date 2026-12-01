@@ -7,26 +7,42 @@ import {
   Download,
   Image as ImageIcon,
   Film,
-  Sparkles,
+  Music,
+  FileText,
+  FolderArchive,
   Trash2,
   FolderOpen,
   RefreshCw,
   CheckSquare,
   Square,
   ShieldAlert,
-  ArrowRight,
-  Sliders,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Search,
+  LayoutGrid,
+  List as ListIcon,
+  Share2,
+  ExternalLink,
   AlertCircle,
   CheckCircle2,
   Loader2,
   Play,
+  Check,
+  X,
 } from 'lucide-react';
-import { AudioLibrary, isNativeAndroid } from '../../plugins/audioLibrary';
+import {
+  AudioLibrary,
+  isNativeAndroid,
+  resolvePlayableAudioUrl,
+} from '../../plugins/audioLibrary';
 import {
   AudioCoverThumbnail,
   DocumentBadgeTile,
+  FileTypeThumbnail,
   MediaThumbnail,
   PdfThumbnail,
+  formatVideoDurationShort,
   isAudioFileItem,
   isImageFileItem,
   isPdfFileItem,
@@ -54,11 +70,7 @@ import {
   updateCachedDuplicates,
 } from '../../utils/fileIndexCache';
 import {
-  StorageRecommendationItem,
-  buildStorageRecommendations,
   classifyWhatsAppWebCategory,
-  compressWebImageFile,
-  compressWebVideoFile,
   deleteWebItems,
   findWebDuplicates,
   getAllWebFileItems,
@@ -73,15 +85,12 @@ export type StorageSubTool =
   | 'duplicates'
   | 'large'
   | 'whatsapp'
-  | 'downloads'
-  | 'photo_compress'
-  | 'video_compress'
-  | 'recommendations';
+  | 'downloads';
 
 interface StorageManagerViewProps {
   initialTool?: StorageSubTool;
   summary: StorageSummaryResult | null;
-  onRefreshSummary: () => Promise<void>;
+  onRefreshSummary: (forceFull?: boolean) => Promise<void>;
   allFilesGranted?: boolean;
   onRequestAllFilesAccess?: () => Promise<void>;
   refreshKey?: number;
@@ -92,13 +101,57 @@ const CATEGORY_META: Array<{
   label: string;
   barColor: string;
   badgeColor: string;
+  iconBg: string;
+  icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { key: 'images', label: 'Images', barColor: 'bg-emerald-500', badgeColor: 'text-emerald-600 dark:text-emerald-400' },
-  { key: 'videos', label: 'Videos', barColor: 'bg-cyan-500', badgeColor: 'text-cyan-600 dark:text-cyan-400' },
-  { key: 'audio', label: 'Audio', barColor: 'bg-violet-500', badgeColor: 'text-violet-600 dark:text-violet-400' },
-  { key: 'documents', label: 'Documents', barColor: 'bg-amber-500', badgeColor: 'text-amber-600 dark:text-amber-400' },
-  { key: 'downloads', label: 'Downloads', barColor: 'bg-blue-500', badgeColor: 'text-blue-600 dark:text-blue-400' },
-  { key: 'other', label: 'Other Files', barColor: 'bg-slate-400', badgeColor: 'text-slate-600 dark:text-slate-400' },
+  {
+    key: 'images',
+    label: 'Images',
+    barColor: 'bg-emerald-500',
+    badgeColor: 'text-emerald-600 dark:text-emerald-400',
+    iconBg: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+    icon: ImageIcon,
+  },
+  {
+    key: 'videos',
+    label: 'Videos',
+    barColor: 'bg-cyan-500',
+    badgeColor: 'text-cyan-600 dark:text-cyan-400',
+    iconBg: 'bg-cyan-500/12 text-cyan-600 dark:text-cyan-400',
+    icon: Film,
+  },
+  {
+    key: 'audio',
+    label: 'Audio',
+    barColor: 'bg-violet-500',
+    badgeColor: 'text-violet-600 dark:text-violet-400',
+    iconBg: 'bg-violet-500/12 text-violet-600 dark:text-violet-400',
+    icon: Music,
+  },
+  {
+    key: 'documents',
+    label: 'Documents',
+    barColor: 'bg-amber-500',
+    badgeColor: 'text-amber-600 dark:text-amber-400',
+    iconBg: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    icon: FileText,
+  },
+  {
+    key: 'downloads',
+    label: 'Downloads',
+    barColor: 'bg-blue-500',
+    badgeColor: 'text-blue-600 dark:text-blue-400',
+    iconBg: 'bg-blue-500/12 text-blue-600 dark:text-blue-400',
+    icon: Download,
+  },
+  {
+    key: 'other',
+    label: 'Other Files',
+    barColor: 'bg-slate-400',
+    badgeColor: 'text-slate-600 dark:text-slate-400',
+    iconBg: 'bg-slate-500/12 text-slate-600 dark:text-slate-400',
+    icon: FolderArchive,
+  },
 ];
 
 export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
@@ -110,6 +163,12 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
   refreshKey = 0,
 }) => {
   const [activeTool, setActiveTool] = useState<StorageSubTool>(initialTool);
+  const [browsingCategory, setBrowsingCategory] = useState<StorageCategoryKey | null>(null);
+  const [categoryItems, setCategoryItems] = useState<PhoneFileItem[]>([]);
+  const [categorySearch, setCategorySearch] = useState('');
+  const [categorySort, setCategorySort] = useState<'date' | 'name' | 'size' | 'type'>('date');
+  const [categoryLayout, setCategoryLayout] = useState<'auto' | 'grid' | 'list'>('auto');
+
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -126,7 +185,6 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
   const [downloadsFiles, setDownloadsFiles] = useState<PhoneFileItem[]>([]);
   const [dlSortBy, setDlSortBy] = useState<'size_desc' | 'date_desc' | 'date_asc'>('size_desc');
   const [dlFilter, setDlFilter] = useState<string>('all');
-  const [recommendations, setRecommendations] = useState<StorageRecommendationItem[]>([]);
 
   // Multi-select & Confirmation dialog
   const [selectedUris, setSelectedUris] = useState<Set<string>>(new Set());
@@ -135,45 +193,13 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
     warningText: string;
   } | null>(null);
 
-  // Photo Compressor state
-  const [photoCandidates, setPhotoCandidates] = useState<PhoneFileItem[]>([]);
-  const [selectedPhoto, setSelectedPhoto] = useState<{
-    item?: PhoneFileItem;
-    webFile?: File;
-    name: string;
-    size: number;
-  } | null>(null);
-  const [photoQuality, setPhotoQuality] = useState(75);
-  const [photoMaxDim, setPhotoMaxDim] = useState(1600);
-  const [photoOverwrite, setPhotoOverwrite] = useState(false);
-  const [photoResult, setPhotoResult] = useState<{
-    originalSize: number;
-    compressedSize: number;
-    displayPath: string;
-    width: number;
-    height: number;
-  } | null>(null);
-
-  // Video Compressor state
-  const [videoCandidates, setVideoCandidates] = useState<PhoneFileItem[]>([]);
-  const [selectedVideo, setSelectedVideo] = useState<{
-    item?: PhoneFileItem;
-    webFile?: File;
-    name: string;
-    size: number;
-  } | null>(null);
-  const [videoMaxDim, setVideoMaxDim] = useState(1280);
-  const [videoBitrateKbps, setVideoBitrateKbps] = useState(1800);
-  const [videoProgress, setVideoProgress] = useState(0);
-  const [videoResult, setVideoResult] = useState<{
-    originalSize: number;
-    compressedSize: number;
-    displayPath: string;
-  } | null>(null);
+  // Lightbox Preview
+  const [previewItem, setPreviewItem] = useState<PhoneFileItem | null>(null);
+  const [previewPool, setPreviewPool] = useState<PhoneFileItem[]>([]);
+  const [previewSrcUrl, setPreviewSrcUrl] = useState<string>('');
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const webFolderInputRef = useRef<HTMLInputElement | null>(null);
-  const webPhotoInputRef = useRef<HTMLInputElement | null>(null);
-  const webVideoInputRef = useRef<HTMLInputElement | null>(null);
   const [indexState, setIndexState] = useState<CachedPhoneIndexState>(() =>
     getCachedPhoneIndexState()
   );
@@ -186,49 +212,148 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
 
   useEffect(() => {
     setActiveTool(initialTool);
+    if (initialTool !== 'analyzer') {
+      setBrowsingCategory(null);
+    }
   }, [initialTool]);
 
-  useEffect(() => {
-    if (!isNativeAndroid()) return;
-    let handle: { remove: () => Promise<void> } | null = null;
-    void PhoneManager.addListener('videoCompressProgress', (payload) => {
-      setVideoProgress(payload.percent || 0);
-    }).then((h) => {
-      handle = h;
-    });
-    return () => {
-      if (handle) void handle.remove();
-    };
-  }, []);
-
-  // Load current sub-tool automatically from pre-indexed cache (only scans if cache isn't ready yet)
   useEffect(() => {
     setSelectedUris(new Set());
     setErrorMsg(null);
     setStatusMsg(null);
+    if (activeTool === 'analyzer' && browsingCategory) {
+      void loadCategoryBrowser(browsingCategory);
+    }
     if (activeTool === 'duplicates') void runDuplicateScan(false);
     if (activeTool === 'large') void runLargeScan(largeMinMb, largeCategory);
     if (activeTool === 'whatsapp') void runWhatsAppScan();
     if (activeTool === 'downloads') void runDownloadsScan();
-    if (activeTool === 'recommendations') void runRecommendationsScan();
-    if (activeTool === 'photo_compress') void loadMediaCandidates('photo');
-    if (activeTool === 'video_compress') void loadMediaCandidates('video');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTool, indexState.ready, indexState.indexedAt, indexState.duplicatesReady]);
+  }, [activeTool, browsingCategory, indexState.ready, indexState.indexedAt, indexState.duplicatesReady]);
 
-  // Automatically re-scan active Storage Manager view when All Files Access permission is granted on resume
   useEffect(() => {
     if (!refreshKey || refreshKey <= 0) return;
-    if (activeTool === 'analyzer') void onRefreshSummary();
+    if (activeTool === 'analyzer') {
+      void onRefreshSummary();
+      if (browsingCategory) void loadCategoryBrowser(browsingCategory);
+    }
     if (activeTool === 'duplicates') void runDuplicateScan(true);
     if (activeTool === 'large') void runLargeScan(largeMinMb, largeCategory);
     if (activeTool === 'whatsapp') void runWhatsAppScan();
     if (activeTool === 'downloads') void runDownloadsScan();
-    if (activeTool === 'recommendations') void runRecommendationsScan();
-    if (activeTool === 'photo_compress') void loadMediaCandidates('photo');
-    if (activeTool === 'video_compress') void loadMediaCandidates('video');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey]);
+
+  useEffect(() => {
+    const onAutoRefresh = () => {
+      if (activeTool === 'analyzer' && browsingCategory) {
+        void loadCategoryBrowser(browsingCategory);
+      } else if (activeTool === 'large') {
+        void runLargeScan(largeMinMb, largeCategory);
+      } else if (activeTool === 'whatsapp') {
+        void runWhatsAppScan();
+      } else if (activeTool === 'downloads') {
+        void runDownloadsScan();
+      }
+    };
+    window.addEventListener('movibe:media-refresh', onAutoRefresh);
+    return () => {
+      window.removeEventListener('movibe:media-refresh', onAutoRefresh);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTool, browsingCategory, largeMinMb, largeCategory]);
+
+  useEffect(() => {
+    if (!previewItem) {
+      setPreviewSrcUrl('');
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    let createdBlobUrl = '';
+    const mediaKind = isVideoFileItem(previewItem) ? 'video' : 'image';
+    setPreviewLoading(true);
+    setPreviewSrcUrl('');
+
+    const resolveFullMedia = async () => {
+      try {
+        if (!isNativeAndroid()) {
+          const entry = getWebStoredEntry(previewItem.id);
+          if (entry && !cancelled) {
+            createdBlobUrl = URL.createObjectURL(entry.file);
+            setPreviewSrcUrl(createdBlobUrl);
+          }
+          return;
+        }
+        const prepared = await AudioLibrary.prepareMediaFile({
+          uri: previewItem.uri,
+          displayName: previewItem.name,
+          mediaKind,
+          keepAlive: true,
+        });
+        if (!cancelled) {
+          setPreviewSrcUrl(resolvePlayableAudioUrl(prepared));
+        }
+      } catch {
+        if (!cancelled) setPreviewSrcUrl('');
+      } finally {
+        if (!cancelled) setPreviewLoading(false);
+      }
+    };
+
+    void resolveFullMedia();
+    return () => {
+      cancelled = true;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
+  }, [previewItem]);
+
+  const openCategoryBrowser = (cat: StorageCategoryKey) => {
+    setCategorySearch('');
+    setCategoryLayout('auto');
+    setSelectedUris(new Set());
+    setBrowsingCategory(cat);
+  };
+
+  const loadCategoryBrowser = async (cat: StorageCategoryKey) => {
+    setErrorMsg(null);
+    if (!isNativeAndroid()) {
+      const items = getAllWebFileItems().filter((f) =>
+        cat === 'downloads'
+          ? f.category === 'downloads' || f.path.toLowerCase().includes('download')
+          : f.category === cat
+      );
+      setCategoryItems(items);
+      setIsLoading(false);
+      return;
+    }
+
+    if (hasCachedPhoneIndex()) {
+      setCategoryItems(getCachedCategoryItems(cat));
+      setIsLoading(false);
+      return;
+    }
+
+    setCategoryItems([]);
+    setIsLoading(true);
+    try {
+      const next = await syncCachedPhoneIndex(false);
+      if (next.ready) {
+        setCategoryItems(next.categoriesFiles[cat] || []);
+      } else {
+        const res = await PhoneManager.getCategoryFiles({
+          category: cat,
+          limit: 2500,
+        });
+        setCategoryItems(res.files || []);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error)?.message || 'Could not load files in this category.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   const handleWebFolderPick = async () => {
     setErrorMsg(null);
@@ -367,24 +492,19 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
 
     if (hasCachedPhoneIndex()) {
       const cached = getCachedCategoryItems('whatsapp');
-      setWhatsappFiles(cached);
-      setWaRequiresSafHint(cached.length === 0);
-      setIsLoading(false);
-      return;
+      if (cached.length > 0) {
+        setWhatsappFiles(cached);
+        setWaRequiresSafHint(false);
+        setIsLoading(false);
+        return;
+      }
     }
 
     setIsLoading(true);
     try {
-      const next = await syncCachedPhoneIndex(false);
-      if (next.ready) {
-        const cached = next.categoriesFiles.whatsapp || [];
-        setWhatsappFiles(cached);
-        setWaRequiresSafHint(cached.length === 0);
-      } else {
-        const res = await PhoneManager.scanWhatsAppMedia();
-        setWhatsappFiles(res.files || []);
-        setWaRequiresSafHint(Boolean(res.requiresSafHint));
-      }
+      const res = await PhoneManager.scanWhatsAppMedia();
+      setWhatsappFiles(res.files || []);
+      setWaRequiresSafHint(Boolean(res.requiresSafHint));
     } catch (err) {
       setErrorMsg((err as Error)?.message || 'WhatsApp media scan failed.');
     } finally {
@@ -456,82 +576,50 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
     }
   };
 
-  const runRecommendationsScan = async (forceRefresh = false) => {
-    setErrorMsg(null);
-    if (!forceRefresh && hasCachedPhoneIndex()) {
-      const dup = getCachedDuplicates();
-      const large = getCachedLargeFiles().filter((f) => f.size >= 50 * 1024 * 1024);
-      const dls = getCachedCategoryItems('downloads');
-      const wa = getCachedCategoryItems('whatsapp');
-      setRecommendations(
-        buildStorageRecommendations({
-          duplicateGroups: dup.groups,
-          largeFiles: large,
-          downloads: dls,
-          whatsappFiles: wa,
-        })
-      );
-      setIsLoading(false);
-      return;
-    }
-
-    setIsLoading(true);
+  const openExternally = async (item: PhoneFileItem) => {
     try {
-      const next = await syncCachedPhoneIndex(forceRefresh);
-      const groups = next.duplicateGroups;
-      const large = next.largeFiles.filter((f) => f.size >= 50 * 1024 * 1024);
-      const dls = next.categoriesFiles.downloads || [];
-      const wa = next.categoriesFiles.whatsapp || [];
-
-      setRecommendations(
-        buildStorageRecommendations({
-          duplicateGroups: groups,
-          largeFiles: large,
-          downloads: dls,
-          whatsappFiles: wa,
-        })
-      );
+      if (isNativeAndroid()) {
+        await PhoneManager.openFileItem({ uri: item.uri, mimeType: item.mimeType });
+      } else {
+        const entry = getWebStoredEntry(item.id);
+        if (entry) {
+          triggerWebBlobDownload(entry.file, item.name);
+          setStatusMsg(`Opened local file download for ${item.name}.`);
+        }
+      }
     } catch (err) {
-      setErrorMsg((err as Error)?.message || 'Could not compute recommendations.');
-    } finally {
-      setIsLoading(false);
+      setErrorMsg((err as Error)?.message || 'No application available to open this file.');
     }
   };
 
-  const loadMediaCandidates = async (kind: 'photo' | 'video') => {
-    if (!isNativeAndroid()) {
-      const all = getAllWebFileItems();
-      if (kind === 'photo') {
-        setPhotoCandidates(all.filter((f) => f.category === 'images'));
-      } else {
-        setVideoCandidates(all.filter((f) => f.category === 'videos'));
-      }
-      return;
-    }
-
-    if (hasCachedPhoneIndex()) {
-      if (kind === 'photo') {
-        setPhotoCandidates(getCachedCategoryItems('images').slice(0, 80));
-      } else {
-        setVideoCandidates(getCachedCategoryItems('videos').slice(0, 60));
-      }
-      setIsLoading(false);
-      return;
-    }
-
-    setIsLoading(true);
+  const handleShareSingle = async (item: PhoneFileItem) => {
     try {
-      const next = await syncCachedPhoneIndex(false);
-      if (kind === 'photo') {
-        setPhotoCandidates((next.categoriesFiles.images || []).slice(0, 80));
+      if (isNativeAndroid()) {
+        await PhoneManager.shareFileItem({
+          uri: item.uri,
+          mimeType: item.mimeType,
+          title: `Share ${item.name}`,
+        });
       } else {
-        setVideoCandidates((next.categoriesFiles.videos || []).slice(0, 60));
+        const entry = getWebStoredEntry(item.id);
+        if (entry && navigator.share) {
+          await navigator.share({ title: item.name, files: [entry.file] });
+        } else if (entry) {
+          triggerWebBlobDownload(entry.file, item.name);
+        }
       }
-    } catch {
-      // ignore permission warnings here
-    } finally {
-      setIsLoading(false);
+    } catch (err) {
+      setErrorMsg((err as Error)?.message || 'Share cancelled or unsupported.');
     }
+  };
+
+  const handleOpenOrPreview = async (item: PhoneFileItem, pool: PhoneFileItem[]) => {
+    if (isImageFileItem(item) || isVideoFileItem(item)) {
+      setPreviewPool(pool.filter((p) => isImageFileItem(p) || isVideoFileItem(p)));
+      setPreviewItem(item);
+      return;
+    }
+    await openExternally(item);
   };
 
   const toggleUriSelection = (uri: string) => {
@@ -546,7 +634,6 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
   const selectAllDuplicateExtras = () => {
     const next = new Set<string>();
     for (const grp of dupGroups) {
-      // Preserve copy 0 (oldest original); mark remaining copies for cleanup
       for (let i = 1; i < grp.files.length; i++) {
         next.add(grp.files[i].uri);
       }
@@ -593,7 +680,8 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
       }
       setSelectedUris(new Set());
       await onRefreshSummary();
-      if (activeTool === 'duplicates') await runDuplicateScan();
+      if (activeTool === 'analyzer' && browsingCategory) await loadCategoryBrowser(browsingCategory);
+      if (activeTool === 'duplicates') await runDuplicateScan(true);
       if (activeTool === 'large') await runLargeScan(largeMinMb, largeCategory);
       if (activeTool === 'whatsapp') await runWhatsAppScan();
       if (activeTool === 'downloads') await runDownloadsScan();
@@ -604,94 +692,23 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
     }
   };
 
-  const handleCompressPhoto = async () => {
-    if (!selectedPhoto) return;
-    setIsLoading(true);
-    setErrorMsg(null);
-    setPhotoResult(null);
-    try {
-      if (isNativeAndroid() && selectedPhoto.item) {
-        const res = await PhoneManager.compressImage({
-          uri: selectedPhoto.item.uri,
-          quality: photoQuality,
-          maxDimension: photoMaxDim,
-          overwriteOriginal: photoOverwrite,
-        });
-        setPhotoResult({
-          originalSize: res.originalSize || selectedPhoto.size,
-          compressedSize: res.compressedSize,
-          displayPath: res.displayPath,
-          width: res.width,
-          height: res.height,
-        });
-        await onRefreshSummary();
-      } else {
-        const file =
-          selectedPhoto.webFile ||
-          (selectedPhoto.item ? getWebStoredEntry(selectedPhoto.item.id)?.file : undefined);
-        if (!file) throw new Error('Pick a photo file first.');
-        const res = await compressWebImageFile(file, photoQuality, photoMaxDim);
-        triggerWebBlobDownload(res.blob, res.fileName);
-        setPhotoResult({
-          originalSize: res.originalSize,
-          compressedSize: res.compressedSize,
-          displayPath: `Downloaded: ${res.fileName}`,
-          width: res.width,
-          height: res.height,
-        });
-      }
-    } catch (err) {
-      setErrorMsg((err as Error)?.message || 'Image compression failed.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleCompressVideo = async () => {
-    if (!selectedVideo) return;
-    setIsLoading(true);
-    setErrorMsg(null);
-    setVideoResult(null);
-    setVideoProgress(0);
-    try {
-      if (isNativeAndroid() && selectedVideo.item) {
-        const res = await PhoneManager.compressVideo({
-          uri: selectedVideo.item.uri,
-          maxDimension: videoMaxDim,
-          bitrateKbps: videoBitrateKbps,
-        });
-        setVideoResult({
-          originalSize: res.originalSize || selectedVideo.size,
-          compressedSize: res.compressedSize,
-          displayPath: res.displayPath,
-        });
-        await onRefreshSummary();
-      } else {
-        const file =
-          selectedVideo.webFile ||
-          (selectedVideo.item ? getWebStoredEntry(selectedVideo.item.id)?.file : undefined);
-        if (!file) throw new Error('Pick a video file first.');
-        const res = await compressWebVideoFile(file, videoMaxDim, videoBitrateKbps, (pct) =>
-          setVideoProgress(pct)
-        );
-        triggerWebBlobDownload(res.blob, res.fileName);
-        setVideoResult({
-          originalSize: res.originalSize,
-          compressedSize: res.compressedSize,
-          displayPath: `Downloaded: ${res.fileName}`,
-        });
-      }
-    } catch (err) {
-      setErrorMsg((err as Error)?.message || 'Video compression failed.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   const usedPercent =
     summary && summary.totalBytes > 0
       ? Math.min(100, Math.round((summary.usedBytes / summary.totalBytes) * 100))
       : 0;
+
+  const visibleCategoryItems = categoryItems
+    .filter((i) => i.name.toLowerCase().includes(categorySearch.trim().toLowerCase()))
+    .sort((a, b) => {
+      if (categorySort === 'size') return b.size - a.size;
+      if (categorySort === 'date') return b.dateModified - a.dateModified;
+      if (categorySort === 'type') return a.category.localeCompare(b.category);
+      return a.name.localeCompare(b.name);
+    });
+
+  const useCategoryGrid =
+    categoryLayout === 'grid' ||
+    (categoryLayout === 'auto' && (browsingCategory === 'images' || browsingCategory === 'videos'));
 
   const filteredWhatsapp = whatsappFiles.filter(
     (f) => waFilter === 'all' || f.category === waFilter
@@ -705,52 +722,30 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
       return b.dateModified - a.dateModified;
     });
 
+  const previewIndex = previewItem
+    ? previewPool.findIndex((i) => i.uri === previewItem.uri)
+    : -1;
+
   const navTools: Array<{ id: StorageSubTool; label: string; icon: React.ReactNode }> = [
     { id: 'analyzer', label: 'Analyzer', icon: <HardDrive className="w-3.5 h-3.5" /> },
     { id: 'duplicates', label: 'Duplicates', icon: <Copy className="w-3.5 h-3.5" /> },
     { id: 'large', label: 'Large Files', icon: <FileWarning className="w-3.5 h-3.5" /> },
     { id: 'whatsapp', label: 'WhatsApp', icon: <MessageCircle className="w-3.5 h-3.5" /> },
     { id: 'downloads', label: 'Downloads', icon: <Download className="w-3.5 h-3.5" /> },
-    { id: 'photo_compress', label: 'Photo Size', icon: <ImageIcon className="w-3.5 h-3.5" /> },
-    { id: 'video_compress', label: 'Video Size', icon: <Film className="w-3.5 h-3.5" /> },
-    { id: 'recommendations', label: 'Tips', icon: <Sparkles className="w-3.5 h-3.5" /> },
   ];
+
+  const activeCategoryMeta = browsingCategory
+    ? CATEGORY_META.find((c) => c.key === browsingCategory)
+    : null;
 
   return (
     <div className="space-y-4">
-      {/* Hidden inputs for Web / Desktop file selection */}
       <input
         ref={webFolderInputRef}
         type="file"
         multiple
         className="hidden"
         onChange={(e) => void handleWebFilesSelected(e.target.files)}
-      />
-      <input
-        ref={webPhotoInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) {
-            setSelectedPhoto({ webFile: f, name: f.name, size: f.size });
-            setPhotoResult(null);
-          }
-        }}
-      />
-      <input
-        ref={webVideoInputRef}
-        type="file"
-        accept="video/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) {
-            setSelectedVideo({ webFile: f, name: f.name, size: f.size });
-            setVideoResult(null);
-          }
-        }}
       />
 
       {/* Horizontal Sub-Tool Navigation */}
@@ -759,7 +754,10 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
           <button
             key={t.id}
             type="button"
-            onClick={() => setActiveTool(t.id)}
+            onClick={() => {
+              setActiveTool(t.id);
+              if (t.id === 'analyzer') setBrowsingCategory(null);
+            }}
             className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer border ${
               activeTool === t.id
                 ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
@@ -786,8 +784,8 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
         </div>
       )}
 
-      {/* A. STORAGE ANALYZER */}
-      {activeTool === 'analyzer' && (
+      {/* A. STORAGE ANALYZER + FILE-MANAGER-STYLE CATEGORY BROWSER */}
+      {activeTool === 'analyzer' && !browsingCategory && (
         <div className="space-y-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -798,8 +796,8 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {isNativeAndroid()
                     ? allFilesGranted
-                      ? 'Live Android StatFs & All Files shared-storage readings'
-                      : 'Live Android StatFs & MediaStore readings'
+                      ? 'Tap any category below to browse Photos, Videos, Audio, Documents & Downloads'
+                      : 'Tap any category below to view indexed files'
                     : 'Real browser storage estimate + local folder workspace'}
                 </p>
               </div>
@@ -817,7 +815,7 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
                 <button
                   type="button"
                   disabled={indexState.isIndexing}
-                  onClick={() => void onRefreshSummary()}
+                  onClick={() => void onRefreshSummary(true)}
                   className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${indexState.isIndexing ? 'animate-spin text-emerald-500' : ''}`} />
@@ -873,20 +871,34 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
               </div>
             </div>
 
-            {/* Category Cards */}
+            {/* Interactive Category Cards (open File-Manager-style browser) */}
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
               {CATEGORY_META.map((cat) => {
                 const stat = summary?.categories[cat.key] || { bytes: 0, count: 0 };
+                const Icon = cat.icon;
                 return (
-                  <div
+                  <button
                     key={cat.key}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-1.5"
+                    type="button"
+                    onClick={() => openCategoryBrowser(cat.key)}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 hover:border-emerald-500/50 hover:bg-white dark:hover:bg-slate-900 space-y-2 text-left transition-all cursor-pointer group"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                        {cat.label}
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${cat.iconBg}`}>
+                          <Icon className="w-3.5 h-3.5" />
+                        </span>
+                        <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                          {cat.label}
+                        </span>
+                      </div>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 shrink-0" />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {stat.count.toLocaleString()} file{stat.count === 1 ? '' : 's'}
                       </span>
-                      <span className={`text-[11px] font-mono font-bold ${cat.badgeColor}`}>
+                      <span className={`font-mono font-bold ${cat.badgeColor}`}>
                         {formatBytes(stat.bytes)}
                       </span>
                     </div>
@@ -901,14 +913,314 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
                         }}
                       />
                     </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {stat.count.toLocaleString()} accessible file{stat.count === 1 ? '' : 's'}
-                    </p>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* A2. STORAGE CATEGORY BROWSER (WORKS LIKE FILE MANAGER) */}
+      {activeTool === 'analyzer' && browsingCategory && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+          {/* Header + Category Quick Pills */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setBrowsingCategory(null);
+                  setSelectedUris(new Set());
+                }}
+                className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+                aria-label="Back to Storage Overview"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+                  {activeCategoryMeta?.label || 'Files'}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {isLoading
+                    ? 'Loading...'
+                    : `${visibleCategoryItems.length.toLocaleString()} item${visibleCategoryItems.length === 1 ? '' : 's'} · ${formatBytes(
+                        visibleCategoryItems.reduce((s, f) => s + (f.size || 0), 0)
+                      )}`}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={indexState.isIndexing}
+              onClick={() => void onRefreshSummary(true)}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${indexState.isIndexing ? 'animate-spin text-emerald-500' : ''}`} />
+              <span>Rescan</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {CATEGORY_META.map((c) => (
+              <button
+                key={c.key}
+                type="button"
+                onClick={() => openCategoryBrowser(c.key)}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap cursor-pointer border ${
+                  browsingCategory === c.key
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Search, Sort & Grid/List Toggle */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={categorySearch}
+                onChange={(e) => setCategorySearch(e.target.value)}
+                placeholder={`Search ${activeCategoryMeta?.label.toLowerCase() || 'files'}...`}
+                className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+              />
+            </div>
+            <select
+              value={categorySort}
+              onChange={(e) => setCategorySort(e.target.value as 'date' | 'name' | 'size' | 'type')}
+              className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+            >
+              <option value="date">Sort: Date</option>
+              <option value="name">Sort: Name</option>
+              <option value="size">Sort: Size</option>
+              <option value="type">Sort: Type</option>
+            </select>
+            <div className="flex items-center p-0.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setCategoryLayout('grid')}
+                className={`p-1.5 rounded-lg cursor-pointer ${
+                  useCategoryGrid
+                    ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+                aria-label="Gallery Grid View"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCategoryLayout('list')}
+                className={`p-1.5 rounded-lg cursor-pointer ${
+                  !useCategoryGrid
+                    ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+                aria-label="Detailed List View"
+              >
+                <ListIcon className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Selection Action Bar */}
+          {selectedUris.size > 0 && (
+            <div className="bg-slate-50 dark:bg-slate-950 border border-emerald-500/40 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                {selectedUris.size} item(s) selected
+              </span>
+              <div className="flex items-center gap-1.5">
+                {selectedUris.size === 1 && (() => {
+                  const single = visibleCategoryItems.find((i) => selectedUris.has(i.uri));
+                  return single ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleShareSingle(single)}
+                      className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Share2 className="w-3 h-3" />
+                      <span>Share</span>
+                    </button>
+                  ) : null;
+                })()}
+                <button
+                  type="button"
+                  onClick={() =>
+                    requestDeleteWithSafetyCheck(
+                      visibleCategoryItems.filter((f) => selectedUris.has(f.uri))
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Items Grid or List */}
+          {visibleCategoryItems.length === 0 && (isLoading || (indexState.isIndexing && !indexState.ready)) ? (
+            <div className="p-8 text-center rounded-xl bg-slate-50 dark:bg-slate-950/50 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 text-emerald-500 animate-spin" />
+              <span>Loading indexed files...</span>
+            </div>
+          ) : visibleCategoryItems.length === 0 ? (
+            <div className="p-8 text-center rounded-xl bg-slate-50 dark:bg-slate-950/50 text-xs text-slate-500 dark:text-slate-400">
+              No accessible files found in this category.
+            </div>
+          ) : useCategoryGrid ? (
+            <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-1.5 max-h-[34rem] overflow-y-auto pr-0.5">
+              {visibleCategoryItems.map((item) => {
+                const checked = selectedUris.has(item.uri);
+                const isImg = isImageFileItem(item);
+                const isVid = isVideoFileItem(item);
+                const durLabel = isVid ? formatVideoDurationShort(item.durationMs) : '';
+
+                return (
+                  <div
+                    key={item.uri}
+                    className={`group relative aspect-square rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border transition-all ${
+                      checked
+                        ? 'border-emerald-500 ring-2 ring-emerald-500/70'
+                        : 'border-slate-200/70 dark:border-slate-800'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedUris.size > 0) {
+                          toggleUriSelection(item.uri);
+                        } else {
+                          void handleOpenOrPreview(item, visibleCategoryItems);
+                        }
+                      }}
+                      className="w-full h-full block cursor-pointer text-left"
+                      aria-label={item.name}
+                    >
+                      {isImg || isVid ? (
+                        <MediaThumbnail item={item} iconSizeClass="w-6 h-6" />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center p-2 bg-slate-50 dark:bg-slate-900">
+                          {isAudioFileItem(item) ? (
+                            <AudioCoverThumbnail item={item} className="w-11 h-11 rounded-lg" />
+                          ) : isPdfFileItem(item) ? (
+                            <PdfThumbnail item={item} className="w-11 h-11 rounded-lg" />
+                          ) : (
+                            <DocumentBadgeTile item={item} className="w-11 h-11 rounded-lg" />
+                          )}
+                        </div>
+                      )}
+                    </button>
+
+                    <div className="absolute inset-x-0 bottom-0 pt-5 pb-1 px-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent pointer-events-none">
+                      {isVid && (
+                        <div className="flex items-center justify-between mb-0.5">
+                          <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-white/25">
+                            <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
+                          </span>
+                          {durLabel && (
+                            <span className="text-[9px] font-mono font-semibold tabular-nums text-white/95">
+                              {durLabel}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <p className="text-[10px] font-medium text-white truncate leading-tight">
+                        {item.name}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleUriSelection(item.uri);
+                      }}
+                      className="absolute top-0 right-0 w-8 h-8 flex items-start justify-end p-1 cursor-pointer"
+                      aria-label={checked ? `Deselect ${item.name}` : `Select ${item.name}`}
+                    >
+                      <span
+                        className={`w-4 h-4 rounded-full flex items-center justify-center border ${
+                          checked
+                            ? 'bg-emerald-600 border-emerald-500 text-white'
+                            : 'bg-black/35 border-white/75 text-transparent'
+                        }`}
+                      >
+                        <Check className="w-2.5 h-2.5" />
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[34rem] overflow-y-auto">
+              {visibleCategoryItems.map((item) => {
+                const checked = selectedUris.has(item.uri);
+                const durLabel = isVideoFileItem(item)
+                  ? formatVideoDurationShort(item.durationMs)
+                  : '';
+                const leftMeta = [
+                  item.dateModified > 0 ? formatShortDateTime(item.dateModified) : 'Unknown date',
+                  ...(durLabel ? [durLabel] : []),
+                ].join(' · ');
+
+                return (
+                  <div
+                    key={item.uri}
+                    className="py-2.5 flex items-center gap-2.5 hover:bg-slate-50 dark:hover:bg-slate-950/40 px-1 rounded-xl"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleUriSelection(item.uri)}
+                      className="cursor-pointer shrink-0 p-1"
+                      aria-label="Select file"
+                    >
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrPreview(item, visibleCategoryItems)}
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                    >
+                      <FileTypeThumbnail item={item} className="w-11 h-11 rounded-xl" />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {item.name}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                          <span className="truncate">{leftMeta}</span>
+                          <span className="shrink-0 font-medium">{formatBytes(item.size)}</span>
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void openExternally(item)}
+                      className="p-2 rounded-lg text-slate-400 hover:text-emerald-600 cursor-pointer shrink-0"
+                      title="Open in external app"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -957,10 +1269,10 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
             <div className="p-6 text-center rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-dashed border-slate-200 dark:border-slate-800 space-y-2">
               <Loader2 className="w-7 h-7 mx-auto text-emerald-500 animate-spin" />
               <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                Preparing duplicate scan...
+                Checking duplicate copies...
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Using cached file sizes and fast header/footer checks before full SHA-256 verification.
+                Matching file sizes and fast header/footer fingerprints before SHA-256 verification.
               </p>
             </div>
           ) : dupGroups.length === 0 ? (
@@ -994,31 +1306,40 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
                     {grp.files.map((file, idx) => {
                       const checked = selectedUris.has(file.uri);
                       return (
-                        <button
-                          key={file.uri}
-                          type="button"
-                          onClick={() => toggleUriSelection(file.uri)}
-                          className="w-full py-2 flex items-center gap-3 text-left cursor-pointer"
-                        >
-                          {checked ? (
-                            <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0" />
-                          ) : (
-                            <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {file.name}
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {file.path || 'MediaStore'} · {formatShortDate(file.dateModified)}
-                            </p>
-                          </div>
+                        <div key={file.uri} className="py-2 flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleUriSelection(file.uri)}
+                            className="p-1 cursor-pointer shrink-0"
+                            aria-label="Select duplicate"
+                          >
+                            {checked ? (
+                              <CheckSquare className="w-4 h-4 text-emerald-600" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-400" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenOrPreview(file, grp.files)}
+                            className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                          >
+                            <FileTypeThumbnail item={file} className="w-10 h-10 rounded-lg" />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {file.name}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {file.path || 'MediaStore'} · {formatShortDate(file.dateModified)}
+                              </p>
+                            </div>
+                          </button>
                           {idx === 0 && (
                             <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
                               Keep 1st Copy
                             </span>
                           )}
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -1108,30 +1429,41 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
             <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
               {largeFiles.map((file) => {
                 const checked = selectedUris.has(file.uri);
+                const durLabel = isVideoFileItem(file) ? formatVideoDurationShort(file.durationMs) : '';
                 return (
-                  <button
-                    key={file.uri}
-                    type="button"
-                    onClick={() => toggleUriSelection(file.uri)}
-                    className="w-full py-2.5 flex items-center gap-3 text-left cursor-pointer"
-                  >
-                    {checked ? (
-                      <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0" />
-                    ) : (
-                      <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {file.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {file.category} · {formatShortDate(file.dateModified)}
-                      </p>
-                    </div>
+                  <div key={file.uri} className="py-2.5 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleUriSelection(file.uri)}
+                      className="p-1 cursor-pointer shrink-0"
+                      aria-label="Select large file"
+                    >
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrPreview(file, largeFiles)}
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                    >
+                      <FileTypeThumbnail item={file} className="w-11 h-11 rounded-xl" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {file.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {file.category} · {formatShortDate(file.dateModified)}
+                          {durLabel ? ` · ${durLabel}` : ''}
+                        </p>
+                      </div>
+                    </button>
                     <span className="text-xs font-mono font-bold text-slate-800 dark:text-slate-200 shrink-0">
                       {formatBytes(file.size)}
                     </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1168,7 +1500,7 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
                 WhatsApp & WhatsApp Business Media
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Images, Videos, Documents, Voice Notes & Forwarded/Sent items
+                Images, Videos, Audio, Voice Notes, Documents & Sent items ({filteredWhatsapp.length})
               </p>
             </div>
             <button
@@ -1205,8 +1537,9 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
               { id: 'all', label: 'All' },
               { id: 'images', label: 'Images' },
               { id: 'videos', label: 'Videos' },
-              { id: 'documents', label: 'Documents' },
+              { id: 'audio', label: 'Audio' },
               { id: 'voice_notes', label: 'Voice Notes' },
+              { id: 'documents', label: 'Documents' },
               { id: 'forwarded', label: 'Sent / Forwarded' },
             ].map((tab) => (
               <button
@@ -1237,42 +1570,39 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
             <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
               {filteredWhatsapp.map((file) => {
                 const checked = selectedUris.has(file.uri);
-                const isImg = isImageFileItem(file);
-                const isVid = isVideoFileItem(file);
                 return (
-                  <button
-                    key={file.uri}
-                    type="button"
-                    onClick={() => toggleUriSelection(file.uri)}
-                    className="w-full py-2.5 flex items-center gap-3 text-left cursor-pointer"
-                  >
-                    {checked ? (
-                      <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0" />
-                    ) : (
-                      <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                    )}
-                    {(isImg || isVid) && (
-                      <div className="w-10 h-10 rounded-lg overflow-hidden shrink-0 relative border border-slate-200 dark:border-slate-800">
-                        <MediaThumbnail item={file} iconSizeClass="w-4 h-4" />
-                        {isVid && (
-                          <span className="absolute inset-0 flex items-center justify-center bg-black/25 pointer-events-none">
-                            <Play className="w-3 h-3 text-white fill-white" />
-                          </span>
-                        )}
+                  <div key={file.uri} className="py-2.5 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleUriSelection(file.uri)}
+                      className="p-1 cursor-pointer shrink-0"
+                      aria-label="Select WhatsApp item"
+                    >
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrPreview(file, filteredWhatsapp)}
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                    >
+                      <FileTypeThumbnail item={file} className="w-11 h-11 rounded-xl" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {file.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {file.category.replace('_', ' ')} · {formatShortDate(file.dateModified)}
+                        </p>
                       </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {file.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {file.category.replace('_', ' ')} · {formatShortDate(file.dateModified)}
-                      </p>
-                    </div>
+                    </button>
                     <span className="text-xs font-mono font-bold tabular-nums text-slate-700 dark:text-slate-200 shrink-0">
                       {formatBytes(file.size)}
                     </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1359,40 +1689,38 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
               {sortedDownloads.map((file) => {
                 const checked = selectedUris.has(file.uri);
                 return (
-                  <button
-                    key={file.uri}
-                    type="button"
-                    onClick={() => toggleUriSelection(file.uri)}
-                    className="w-full py-2.5 flex items-center gap-3 text-left cursor-pointer"
-                  >
-                    {checked ? (
-                      <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0" />
-                    ) : (
-                      <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                    )}
-                    {isImageFileItem(file) || isVideoFileItem(file) ? (
-                      <div className="w-10 h-10 rounded-lg overflow-hidden shrink-0 border border-slate-200 dark:border-slate-800">
-                        <MediaThumbnail item={file} iconSizeClass="w-4 h-4" />
+                  <div key={file.uri} className="py-2.5 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleUriSelection(file.uri)}
+                      className="p-1 cursor-pointer shrink-0"
+                      aria-label="Select download"
+                    >
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrPreview(file, sortedDownloads)}
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                    >
+                      <FileTypeThumbnail item={file} className="w-11 h-11 rounded-xl" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {file.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {file.dateModified > 0 ? formatShortDateTime(file.dateModified) : 'Unknown date'}
+                        </p>
                       </div>
-                    ) : isAudioFileItem(file) ? (
-                      <AudioCoverThumbnail item={file} className="w-10 h-10 rounded-lg" />
-                    ) : isPdfFileItem(file) ? (
-                      <PdfThumbnail item={file} className="w-10 h-10 rounded-lg" />
-                    ) : (
-                      <DocumentBadgeTile item={file} className="w-10 h-10 rounded-lg" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {file.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {file.dateModified > 0 ? formatShortDateTime(file.dateModified) : 'Unknown date'}
-                      </p>
-                    </div>
+                    </button>
                     <span className="text-xs font-mono font-bold text-slate-700 dark:text-slate-200 shrink-0">
                       {formatBytes(file.size)}
                     </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1420,313 +1748,123 @@ export const StorageManagerView: React.FC<StorageManagerViewProps> = ({
         </div>
       )}
 
-      {/* F. PHOTO COMPRESSOR */}
-      {activeTool === 'photo_compress' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Local Photo Compressor
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Saves a compressed JPEG copy locally — originals are never overwritten without explicit opt-in
-              </p>
-            </div>
+      {/* Full-Screen Photo & Video Preview Lightbox */}
+      {previewItem && (
+        <div className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-white/10">
             <button
               type="button"
-              onClick={() => webPhotoInputRef.current?.click()}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              onClick={() => setPreviewItem(null)}
+              className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
+              aria-label="Close preview"
             >
-              Pick Any Photo File
+              <X className="w-5 h-5" />
             </button>
-          </div>
-
-          {photoCandidates.length > 0 && (
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
-                Or select from device images:
-              </label>
-              <select
-                value={selectedPhoto?.item?.uri || ''}
-                onChange={(e) => {
-                  const found = photoCandidates.find((p) => p.uri === e.target.value);
-                  if (found) {
-                    setSelectedPhoto({ item: found, name: found.name, size: found.size });
-                    setPhotoResult(null);
-                  }
-                }}
-                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
-              >
-                <option value="">-- Choose an image --</option>
-                {photoCandidates.map((img) => (
-                  <option key={img.uri} value={img.uri}>
-                    {img.name} ({formatBytes(img.size)})
-                  </option>
-                ))}
-              </select>
+            <div className="min-w-0 flex-1 text-center">
+              <p className="text-xs sm:text-sm font-semibold truncate">{previewItem.name}</p>
+              <p className="text-[11px] text-white/65 tabular-nums truncate">
+                {formatBytes(previewItem.size)}
+                {previewItem.dateModified > 0 ? ` · ${formatShortDate(previewItem.dateModified)}` : ''}
+                {previewIndex >= 0 ? ` · ${previewIndex + 1} / ${previewPool.length}` : ''}
+              </p>
             </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1.5">
-              <div className="flex justify-between text-xs font-semibold">
-                <span>JPEG Quality</span>
-                <span className="text-emerald-600 dark:text-emerald-400">{photoQuality}%</span>
-              </div>
-              <input
-                type="range"
-                min={35}
-                max={95}
-                step={5}
-                value={photoQuality}
-                onChange={(e) => setPhotoQuality(Number(e.target.value))}
-                className="w-full accent-emerald-600"
-              />
-            </div>
-
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1.5">
-              <label className="text-xs font-semibold block">Output Max Dimension</label>
-              <select
-                value={photoMaxDim}
-                onChange={(e) => setPhotoMaxDim(Number(e.target.value))}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
-              >
-                <option value={1080}>1080 px (Lightest)</option>
-                <option value={1600}>1600 px (Balanced)</option>
-                <option value={2160}>2160 px (High Detail)</option>
-                <option value={0}>Keep Original Dimensions</option>
-              </select>
-            </div>
-          </div>
-
-          {isNativeAndroid() && (
-            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={photoOverwrite}
-                onChange={(e) => setPhotoOverwrite(e.target.checked)}
-                className="rounded accent-emerald-600"
-              />
-              <span>Overwrite original image file (if off, saves a new copy to Pictures/Mo Vibe Compressed)</span>
-            </label>
-          )}
-
-          {selectedPhoto && (
-            <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-100/70 dark:bg-slate-800/60">
-              <div className="text-xs">
-                <p className="font-bold text-slate-900 dark:text-white">{selectedPhoto.name}</p>
-                <p className="text-slate-500 dark:text-slate-400">
-                  Original size: {formatBytes(selectedPhoto.size)}
-                </p>
-              </div>
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                disabled={isLoading}
-                onClick={() => void handleCompressPhoto()}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                onClick={() => void handleShareSingle(previewItem)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                title="Share"
+                aria-label="Share"
               >
-                {isLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sliders className="w-3.5 h-3.5" />}
-                <span>Compress Photo</span>
+                <Share2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExternally(previewItem)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                title="Open with external app"
+                aria-label="Open with external app"
+              >
+                <ExternalLink className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const toDel = previewItem;
+                  setPreviewItem(null);
+                  requestDeleteWithSafetyCheck([toDel]);
+                }}
+                className="w-9 h-9 rounded-full bg-rose-500/20 hover:bg-rose-500/40 text-rose-300 flex items-center justify-center cursor-pointer"
+                title="Delete"
+                aria-label="Delete"
+              >
+                <Trash2 className="w-4 h-4" />
               </button>
             </div>
-          )}
-
-          {photoResult && (
-            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs space-y-1">
-              <p className="font-bold text-emerald-700 dark:text-emerald-300">
-                Compressed: {formatBytes(photoResult.originalSize)} &rarr;{' '}
-                {formatBytes(photoResult.compressedSize)} ({photoResult.width}x{photoResult.height})
-              </p>
-              <p className="text-slate-600 dark:text-slate-300">
-                Saved {formatBytes(Math.max(0, photoResult.originalSize - photoResult.compressedSize))} ·{' '}
-                {photoResult.displayPath}
-              </p>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* G. VIDEO COMPRESSOR */}
-      {activeTool === 'video_compress' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Local Video Compressor
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {isNativeAndroid()
-                  ? 'Hardware MediaCodec H.264/AAC transcoder saved to Movies/Mo Vibe Compressed'
-                  : 'Browser local re-encoder saving compressed WebM copy'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => webVideoInputRef.current?.click()}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-            >
-              Pick Video File
-            </button>
           </div>
 
-          {videoCandidates.length > 0 && (
-            <select
-              value={selectedVideo?.item?.uri || ''}
-              onChange={(e) => {
-                const found = videoCandidates.find((v) => v.uri === e.target.value);
-                if (found) {
-                  setSelectedVideo({ item: found, name: found.name, size: found.size });
-                  setVideoResult(null);
-                }
-              }}
-              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
-            >
-              <option value="">-- Choose a video --</option>
-              {videoCandidates.map((vid) => (
-                <option key={vid.uri} value={vid.uri}>
-                  {vid.name} ({formatBytes(vid.size)})
-                </option>
-              ))}
-            </select>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1.5">
-              <label className="text-xs font-semibold block">Target Resolution</label>
-              <select
-                value={videoMaxDim}
-                onChange={(e) => setVideoMaxDim(Number(e.target.value))}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+          <div className="relative flex-1 min-h-0 flex items-center justify-center p-2 sm:p-6">
+            {previewIndex > 0 && (
+              <button
+                type="button"
+                onClick={() => setPreviewItem(previewPool[previewIndex - 1])}
+                className="absolute left-2 sm:left-4 z-10 w-10 h-10 rounded-full bg-black/60 hover:bg-black/80 border border-white/15 flex items-center justify-center cursor-pointer"
+                aria-label="Previous item"
               >
-                <option value={640}>480p SD (Compact)</option>
-                <option value={1280}>720p HD (Recommended)</option>
-                <option value={1920}>1080p Full HD</option>
-              </select>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1.5">
-              <label className="text-xs font-semibold block">Target Quality / Bitrate</label>
-              <select
-                value={videoBitrateKbps}
-                onChange={(e) => setVideoBitrateKbps(Number(e.target.value))}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
-              >
-                <option value={900}>Small File (900 kbps)</option>
-                <option value={1800}>Balanced (1.8 Mbps)</option>
-                <option value={3200}>High Quality (3.2 Mbps)</option>
-              </select>
-            </div>
-          </div>
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+            )}
 
-          {selectedVideo && (
-            <div className="p-3 rounded-xl bg-slate-100/70 dark:bg-slate-800/60 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div>
-                  <p className="font-bold text-slate-900 dark:text-white">{selectedVideo.name}</p>
-                  <p className="text-slate-500 dark:text-slate-400">
-                    Original: {formatBytes(selectedVideo.size)} · Estimated target ratio:{' '}
-                    ~{videoMaxDim <= 640 ? '30–45%' : videoMaxDim <= 1280 ? '45–65%' : '65–85%'}
-                  </p>
+            {previewLoading ? (
+              <div className="flex flex-col items-center gap-2 text-xs text-white/75">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+                <span>Loading preview...</span>
+              </div>
+            ) : previewSrcUrl ? (
+              isVideoFileItem(previewItem) ? (
+                <video
+                  key={previewSrcUrl}
+                  src={previewSrcUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-w-full max-h-full rounded-xl bg-black"
+                />
+              ) : (
+                <img
+                  key={previewSrcUrl}
+                  src={previewSrcUrl}
+                  alt={previewItem.name}
+                  referrerPolicy="no-referrer"
+                  className="max-w-full max-h-full object-contain rounded-lg"
+                />
+              )
+            ) : (
+              <div className="flex flex-col items-center gap-3 text-center max-w-xs">
+                <div className="w-48 h-48 rounded-2xl overflow-hidden border border-white/15">
+                  <MediaThumbnail item={previewItem} iconSizeClass="w-12 h-12" />
                 </div>
                 <button
                   type="button"
-                  disabled={isLoading}
-                  onClick={() => void handleCompressVideo()}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  onClick={() => void openExternally(previewItem)}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
                 >
-                  {isLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Film className="w-3.5 h-3.5" />}
-                  <span>Compress Video</span>
+                  Open in Default App
                 </button>
               </div>
-              {isLoading && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px] font-mono">
-                    <span>Compressing offline...</span>
-                    <span>{videoProgress}%</span>
-                  </div>
-                  <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-500 transition-all"
-                      style={{ width: `${videoProgress}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+            )}
 
-          {videoResult && (
-            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs space-y-1">
-              <p className="font-bold text-emerald-700 dark:text-emerald-300">
-                Video Compressed: {formatBytes(videoResult.originalSize)} &rarr;{' '}
-                {formatBytes(videoResult.compressedSize)}
-              </p>
-              <p className="text-slate-600 dark:text-slate-300">
-                Actual space saved:{' '}
-                {formatBytes(Math.max(0, videoResult.originalSize - videoResult.compressedSize))} ·{' '}
-                {videoResult.displayPath}
-              </p>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* H. STORAGE RECOMMENDATIONS */}
-      {activeTool === 'recommendations' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Storage Recommendations
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Inspect real cleanup opportunities — nothing is ever deleted automatically
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void runRecommendationsScan(true)}
-              disabled={isLoading || indexState.isIndexing}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              {isLoading || indexState.isIndexing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              <span>Refresh</span>
-            </button>
+            {previewIndex >= 0 && previewIndex < previewPool.length - 1 && (
+              <button
+                type="button"
+                onClick={() => setPreviewItem(previewPool[previewIndex + 1])}
+                className="absolute right-2 sm:right-4 z-10 w-10 h-10 rounded-full bg-black/60 hover:bg-black/80 border border-white/15 flex items-center justify-center cursor-pointer"
+                aria-label="Next item"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            )}
           </div>
-
-          {!isLoading && recommendations.length === 0 ? (
-            <div className="p-6 text-center rounded-xl bg-slate-50 dark:bg-slate-950/50 text-xs text-slate-500 dark:text-slate-400">
-              No redundant duplicates, oversized archives, or stale download suggestions detected in your accessible storage right now.
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {recommendations.map((rec) => (
-                <div
-                  key={rec.id}
-                  className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <p className="text-xs font-bold text-slate-900 dark:text-white">
-                      {rec.title}
-                    </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {rec.description}
-                    </p>
-                    <span className="inline-block text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                      Estimated savings: {formatBytes(rec.estimatedSavingsBytes)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTool(rec.targetTool)}
-                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    <span>Review</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
 

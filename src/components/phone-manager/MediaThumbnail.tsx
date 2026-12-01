@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileText, Film, Folder, Image as ImageIcon, Music } from 'lucide-react';
+import { FileText, Film, Folder, Image as ImageIcon, Music, Play } from 'lucide-react';
 import {
   AudioLibrary,
   isNativeAndroid,
@@ -487,4 +487,42 @@ export const DocumentBadgeTile: React.FC<{
       <FileText className="w-4 h-4 text-slate-400" />
     </div>
   );
+};
+
+export const FileTypeThumbnail: React.FC<{
+  item: PhoneFileItem;
+  className?: string;
+  iconSizeClass?: string;
+}> = ({ item, className = 'w-11 h-11 rounded-xl', iconSizeClass = 'w-4 h-4' }) => {
+  if (item.isDirectory) {
+    return (
+      <div className={`${className} bg-amber-500/12 flex items-center justify-center shrink-0`}>
+        <Folder className="w-5 h-5 text-amber-500" />
+      </div>
+    );
+  }
+  if (isImageFileItem(item)) {
+    return (
+      <div className={`${className} overflow-hidden shrink-0 border border-slate-200 dark:border-slate-800`}>
+        <MediaThumbnail item={item} iconSizeClass={iconSizeClass} />
+      </div>
+    );
+  }
+  if (isVideoFileItem(item)) {
+    return (
+      <div className={`${className} overflow-hidden shrink-0 relative border border-slate-200 dark:border-slate-800`}>
+        <MediaThumbnail item={item} iconSizeClass={iconSizeClass} />
+        <span className="absolute bottom-1 left-1 w-4 h-4 rounded-full bg-black/60 flex items-center justify-center pointer-events-none">
+          <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
+        </span>
+      </div>
+    );
+  }
+  if (isAudioFileItem(item)) {
+    return <AudioCoverThumbnail item={item} className={className} />;
+  }
+  if (isPdfFileItem(item)) {
+    return <PdfThumbnail item={item} className={className} />;
+  }
+  return <DocumentBadgeTile item={item} className={className} />;
 };

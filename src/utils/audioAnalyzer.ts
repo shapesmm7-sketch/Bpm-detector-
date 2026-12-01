@@ -125,54 +125,185 @@ export async function decodeAudioData(data: ArrayBuffer): Promise<AudioBuffer> {
   return await ctx.decodeAudioData(bufferCopy);
 }
 
+interface BassPeriodicityMetrics {
+  r1: number;
+  r2: number;
+  r4: number;
+  r8: number;
+  weighted: number;
+}
+
 /**
- * Evaluates periodic transient autocorrelation score for a candidate BPM.
- * Tests if rhythmic energy repeats at period tau, 2*tau, and 4*tau.
- * This filters out accidental syncopated intervals (e.g. 93 BPM in a 120 BPM song).
+ * Evaluates normalized periodic transient autocorrelation score for a candidate BPM.
+ * Tests if rhythmic energy repeats at period tau, 2*tau, 4*tau, and 8*tau.
  */
-function scoreTempoAutocorrelation(
+function evaluateTempoPeriodicity(
   envelope: Float32Array,
   envSampleRate: number,
   candidateBpm: number
-): number {
+): BassPeriodicityMetrics {
   const tau = Math.round((60 / candidateBpm) * envSampleRate);
   const N = envelope.length;
-  if (tau <= 0 || tau >= N / 2) return 0;
-
-  const tau2 = tau * 2;
-  const tau4 = tau * 4;
-
-  let r1 = 0;
-  let count1 = 0;
-  for (let i = 0; i < N - tau; i += 2) {
-    r1 += envelope[i] * envelope[i + tau];
-    count1++;
+  if (tau <= 0 || tau >= N / 2) {
+    return { r1: 0, r2: 0, r4: 0, r8: 0, weighted: 0 };
   }
-  const score1 = count1 > 0 ? r1 / count1 : 0;
 
-  let r2 = 0;
-  let count2 = 0;
-  if (tau2 < N) {
-    for (let i = 0; i < N - tau2; i += 2) {
-      r2 += envelope[i] * envelope[i + tau2];
-      count2++;
+  let zeroEnergy = 0;
+  for (let i = 0; i < N; i += 2) {
+    zeroEnergy += envelope[i] * envelope[i];
+  }
+  const meanEnergy = zeroEnergy / Math.max(1, Math.ceil(N / 2));
+  if (meanEnergy <= 1e-12) {
+    return { r1: 0, r2: 0, r4: 0, r8: 0, weighted: 0 };
+  }
+
+  const normalizedLag = (lag: number): number => {
+    if (lag <= 0 || lag >= N - 8) return 0;
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < N - lag; i += 2) {
+      sum += envelope[i] * envelope[i + lag];
+      count++;
+    }
+    return count > 0 ? Math.max(0, (sum / count) / meanEnergy) : 0;
+  };
+
+  // Peak slightly around +-1 envelope frame to avoid quantization miss
+  const peakLag = (baseLag: number): number => {
+    return Math.max(
+      normalizedLag(baseLag),
+      normalizedLag(Math.max(1, baseLag - 1)),
+      normalizedLag(baseLag + 1)
+    );
+  };
+
+  const r1 = peakLag(tau);
+  const r2 = peakLag(tau * 2);
+  const r4 = peakLag(tau * 4);
+  const r8 = peakLag(tau * 8);
+
+  const weighted = r1 * 1.0 + r2 * 0.85 + r4 * 0.75 + r8 * 0.45;
+  return { r1, r2, r4, r8, weighted };
+}
+
+function findPeakGrooveStartSample(
+  ch0: Float32Array,
+  ch1: Float32Array | null,
+  sampleRate: number,
+  windowSeconds: number
+): number {
+  const totalLen = ch0.length;
+  const durationSec = totalLen / sampleRate;
+  if (durationSec <= windowSeconds + 2) {
+    return durationSec > 20 ? Math.floor(4 * sampleRate) : 0;
+  }
+
+  const blockSec = 2;
+  const stepSec = 4;
+  const blockSamples = Math.floor(blockSec * sampleRate);
+  const stride = Math.max(1, Math.floor(blockSamples / 400));
+  const minStartSec = durationSec > 35 ? 6 : 0;
+  const maxStartSec = Math.min(durationSec - windowSeconds, 150);
+
+  // Measure energy per 2s slot
+  const energies: { sec: number; e: number }[] = [];
+  for (let sec = minStartSec; sec <= maxStartSec + windowSeconds - blockSec; sec += stepSec) {
+    const idx0 = Math.floor(sec * sampleRate);
+    const idx1 = Math.min(totalLen, idx0 + blockSamples);
+    let sumSq = 0;
+    let count = 0;
+    for (let i = idx0; i < idx1; i += stride) {
+      let s = ch0[i] || 0;
+      if (ch1 && i < ch1.length) s = (s + ch1[i]) * 0.5;
+      sumSq += s * s;
+      count++;
+    }
+    energies.push({ sec, e: count > 0 ? sumSq / count : 0 });
+  }
+
+  if (energies.length === 0) return 0;
+  const windowSlots = Math.max(1, Math.floor(windowSeconds / stepSec));
+  let bestStartSec = minStartSec;
+  let bestWindowSum = -1;
+
+  for (let i = 0; i <= Math.max(0, energies.length - windowSlots); i++) {
+    let wSum = 0;
+    for (let j = 0; j < windowSlots && i + j < energies.length; j++) {
+      wSum += energies[i + j].e;
+    }
+    if (wSum > bestWindowSum) {
+      bestWindowSum = wSum;
+      bestStartSec = energies[i].sec;
     }
   }
-  const score2 = count2 > 0 ? r2 / count2 : 0;
 
-  let r4 = 0;
-  let count4 = 0;
-  if (tau4 < N) {
-    for (let i = 0; i < N - tau4; i += 2) {
-      r4 += envelope[i] * envelope[i + tau4];
-      count4++;
+  return Math.max(0, Math.floor(bestStartSec * sampleRate));
+}
+
+function buildBassOnsetEnvelope(
+  ch0: Float32Array,
+  ch1: Float32Array | null,
+  sampleRate: number,
+  startSample: number,
+  numSamples: number
+): { env: Float32Array; rate: number } {
+  const targetEnvRate = 240;
+  const hopSamples = Math.max(1, Math.floor(sampleRate / targetEnvRate));
+  const envRate = sampleRate / hopSamples;
+  const envLength = Math.max(16, Math.floor(numSamples / hopSamples));
+
+  // Low-pass filter <= ~130 Hz to emphasize kick & sub-bass downbeats (robust against 3:2 hi-hat/shaker syncopation)
+  const cutoffHz = 130;
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / sampleRate;
+  const alpha = dt / (rc + dt);
+
+  const rmsFrames = new Float32Array(envLength);
+  let lp = 0;
+  let maxRms = 1e-6;
+
+  for (let f = 0; f < envLength; f++) {
+    const baseIdx = startSample + f * hopSamples;
+    const endIdx = Math.min(ch0.length, baseIdx + hopSamples);
+    let sqSum = 0;
+    let cnt = 0;
+    // Step by 2 inside dense frames for speed while keeping clean 130 Hz response
+    const innerStep = sampleRate > 32000 ? 2 : 1;
+    for (let i = baseIdx; i < endIdx; i += innerStep) {
+      let s = ch0[i] || 0;
+      if (ch1 && i < ch1.length) s = (s + ch1[i]) * 0.5;
+      lp = lp + alpha * (s - lp);
+      sqSum += lp * lp;
+      cnt++;
     }
+    const rms = cnt > 0 ? Math.sqrt(sqSum / cnt) : 0;
+    rmsFrames[f] = rms;
+    if (rms > maxRms) maxRms = rms;
   }
-  const score4 = count4 > 0 ? r4 / count4 : 0;
 
-  // Combined harmonic resonance:
-  // Primary beat + half-bar (2 beats) + full bar (4 beats)
-  return score1 * 1.0 + score2 * 0.7 + score4 * 0.4;
+  // Positive onset flux (catches sharp attack transients cleanly regardless of bass phase/polarity)
+  const flux = new Float32Array(envLength);
+  for (let f = 1; f < envLength; f++) {
+    const diff = (rmsFrames[f] - rmsFrames[f - 1] * 0.85) / maxRms;
+    flux[f] = diff > 0 ? diff : 0;
+  }
+
+  // Local baseline subtraction (~0.5s window) so steady sustained notes flatten out
+  const halfWin = Math.max(8, Math.round(envRate * 0.25));
+  const prefix = new Float32Array(envLength + 1);
+  for (let f = 0; f < envLength; f++) {
+    prefix[f + 1] = prefix[f] + flux[f];
+  }
+
+  const onsetEnv = new Float32Array(envLength);
+  for (let f = 0; f < envLength; f++) {
+    const a = Math.max(0, f - halfWin);
+    const b = Math.min(envLength, f + halfWin + 1);
+    const localAvg = (prefix[b] - prefix[a]) / Math.max(1, b - a);
+    onsetEnv[f] = Math.max(0, flux[f] - localAvg * 0.9);
+  }
+
+  return { env: onsetEnv, rate: envRate };
 }
 
 /**
@@ -204,7 +335,7 @@ export function snapToDjGrid(rawBpm: number): number {
 /**
  * High-accuracy multi-stage BPM detection matching professional DJ equipment.
  * Combines Dixon's BeatRoot Agent Engine, realtime-bpm-analyzer Tempogram (spectral flux),
- * low-pass peak interval clustering, and ID3 studio master tags.
+ * sub-bass onset comb resonator, 3:2 polyrhythm resolver (Afrobeats/Dancehall), and ID3 studio tags.
  */
 export async function detectBPM(
   audioBuffer: AudioBuffer,
@@ -234,27 +365,31 @@ export async function detectBPM(
   const ch0 = audioBuffer.getChannelData(0);
   const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
 
-  // 2. Prepare Low-Pass Filtered Transient Envelope for Resonator Verification
+  // 2. Select highest-energy groove window & build Sub-Bass Onset Strength Envelope
+  const maxSec = Math.min(duration, 48);
+  const startSample = findPeakGrooveStartSample(ch0, ch1, sampleRate, maxSec);
+  const startSec = startSample / sampleRate;
+  const numSamples = Math.min(ch0.length - startSample, Math.floor(maxSec * sampleRate));
+
+  const { env: bassEnv, rate: bassEnvRate } = buildBassOnsetEnvelope(
+    ch0,
+    ch1,
+    sampleRate,
+    startSample,
+    numSamples
+  );
+
+  // Also keep a fast 600 Hz full-band filtered power envelope for general onset verification
   const envSampleRate = 600;
   const downsampleRatio = Math.max(1, Math.floor(sampleRate / envSampleRate));
   const effectiveEnvRate = sampleRate / downsampleRatio;
-
-  // Focus analysis on the core groove (skip intro silence)
-  const startSec = duration > 20 ? 4 : 0;
-  const maxSec = Math.min(duration - startSec, 60);
-  const startSample = Math.floor(startSec * sampleRate);
-  const numSamples = Math.floor(maxSec * sampleRate);
   const envLength = Math.floor(numSamples / downsampleRatio);
-
   const env = new Float32Array(envLength);
-  const cutoffFreq = 150;
-  const rc = 1.0 / (2 * Math.PI * cutoffFreq);
+  const rc = 1.0 / (2 * Math.PI * 150);
   const dt = 1.0 / effectiveEnvRate;
   const alpha = dt / (rc + dt);
-
   let lastFilterVal = 0;
   let envMean = 0;
-
   for (let i = 0; i < envLength; i++) {
     const srcIdx = startSample + i * downsampleRatio;
     let sample = ch0[srcIdx] || 0;
@@ -262,18 +397,17 @@ export async function detectBPM(
       sample = (sample + ch1[srcIdx]) * 0.5;
     }
     lastFilterVal = lastFilterVal + alpha * (sample - lastFilterVal);
-    const power = lastFilterVal > 0 ? lastFilterVal * lastFilterVal : 0;
+    const power = lastFilterVal * lastFilterVal;
     env[i] = power;
     envMean += power;
   }
-
   envMean /= envLength || 1;
   for (let i = 0; i < envLength; i++) {
     env[i] = Math.max(0, env[i] - envMean * 0.8);
   }
 
   // 3. Multi-Engine Rhythmic Analysis:
-  // A. Simon Dixon's BeatRoot Agent Model (MusicTempo) with sample-rate adaptation
+  // A. Simon Dixon's BeatRoot Agent Model (MusicTempo) centered on active groove window
   let beatRootBpm: number | null = null;
   let beatRootList: number[] = [];
   let firstBeatOffset = 0.05;
@@ -300,30 +434,37 @@ export async function detectBPM(
     console.warn('BeatRoot error:', err);
   }
 
-  // B. realtime-bpm-analyzer Tempogram (multi-band spectral flux + 4-beat comb filter)
+  // B. realtime-bpm-analyzer Tempogram
   let tempogramResults: { tempo: number; count: number; confidence: number }[] = [];
   try {
     tempogramResults = await analyzeFullBuffer(audioBuffer, {
       detector: 'tempogram',
-      tempoRange: { min: 70, max: 180 },
+      tempoRange: { min: 70, max: 185 },
     });
   } catch (err) {
     console.warn('tempogram error:', err);
   }
 
-  // C. realtime-bpm-analyzer Peaks (biquad low-pass interval clustering)
+  // C. realtime-bpm-analyzer Peaks
   let peaksResults: { tempo: number; count: number; confidence: number }[] = [];
   try {
     peaksResults = await analyzeFullBuffer(audioBuffer, {
       detector: 'peaks',
-      tempoRange: { min: 70, max: 180 },
+      tempoRange: { min: 70, max: 185 },
     });
   } catch (err) {
     console.warn('peaks error:', err);
   }
 
-  // 4. Candidate Gathering & Multi-Engine Consensus
-  // Real DJ software clusters hypothesis candidates from genuine musical onsets
+  // D. Sub-bass onset comb sweep (76..182 BPM) to ensure bass/kick fundamental is always in candidate pool
+  const bassSweepScores: { bpm: number; score: number }[] = [];
+  for (let bpm = 76; bpm <= 182; bpm += 1) {
+    const metrics = evaluateTempoPeriodicity(bassEnv, bassEnvRate, bpm);
+    bassSweepScores.push({ bpm, score: metrics.weighted });
+  }
+  bassSweepScores.sort((a, b) => b.score - a.score);
+
+  // 4. Candidate Gathering & Multi-Engine Consensus (with 3:2 / 2:3 polyrhythmic hypotheses)
   interface CandidateCluster {
     score: number;
     weightedSum: number;
@@ -335,9 +476,8 @@ export async function detectBPM(
   const candidateScores = new Map<number, CandidateCluster>();
 
   function registerCandidate(tempo: number, weight: number, source: string) {
-    if (isNaN(tempo) || tempo < 45 || tempo > 230) return;
+    if (isNaN(tempo) || tempo < 45 || tempo > 230 || weight <= 0) return;
 
-    // Cluster with existing candidate within 1.3 BPM
     let matchedKey: number | null = null;
     for (const key of candidateScores.keys()) {
       if (Math.abs(key - tempo) <= 1.3) {
@@ -362,65 +502,93 @@ export async function detectBPM(
     candidateScores.set(key, entry);
   }
 
-  // Primary BeatRoot candidate
   if (beatRootBpm) {
-    registerCandidate(beatRootBpm, 4.0, 'BeatRoot');
-    if (beatRootBpm > 150) registerCandidate(beatRootBpm / 2, 2.0, 'BeatRootHalf');
-    if (beatRootBpm < 90) registerCandidate(beatRootBpm * 2, 2.0, 'BeatRootDouble');
-  }
-
-  // BeatRoot hypothesis list
-  for (let i = 0; i < Math.min(beatRootList.length, 3); i++) {
-    const period = beatRootList[i];
-    if (period > 0.25 && period < 1.5) {
-      const hyp = 60 / period;
-      registerCandidate(hyp, 1.8 - i * 0.4, `BeatRootHyp_${i}`);
+    registerCandidate(beatRootBpm, 3.8, 'BeatRoot');
+    if (beatRootBpm > 150) registerCandidate(beatRootBpm / 2, 1.8, 'BeatRootHalf');
+    if (beatRootBpm < 90) registerCandidate(beatRootBpm * 2, 1.8, 'BeatRootDouble');
+    if (beatRootBpm >= 132 && beatRootBpm <= 215) {
+      registerCandidate((beatRootBpm * 2) / 3, 1.35, 'BeatRoot_TwoThirds');
+    } else if (beatRootBpm >= 62 && beatRootBpm <= 95) {
+      registerCandidate(beatRootBpm * 1.5, 0.9, 'BeatRoot_ThreeHalves');
     }
   }
 
-  // Tempogram candidates (spectral flux)
+  for (let i = 0; i < Math.min(beatRootList.length, 4); i++) {
+    const period = beatRootList[i];
+    if (period > 0.25 && period < 1.5) {
+      const hyp = 60 / period;
+      const w = Math.max(0.4, 1.6 - i * 0.35);
+      registerCandidate(hyp, w, `BeatRootHyp_${i}`);
+      if (hyp >= 132 && hyp <= 215) {
+        registerCandidate((hyp * 2) / 3, w * 0.45, `BeatRootHyp_${i}_TwoThirds`);
+      }
+    }
+  }
+
   if (tempogramResults && tempogramResults.length > 0) {
     for (let i = 0; i < Math.min(tempogramResults.length, 4); i++) {
       const tc = tempogramResults[i];
       const conf = tc.confidence || 0.6;
-      const w = (conf * 3.8) / (i + 1);
+      const w = (conf * 3.5) / (i + 1);
       registerCandidate(tc.tempo, w, `Tempogram_${i}`);
       if (tc.tempo < 90) registerCandidate(tc.tempo * 2, w * 0.85, `Tempogram_${i}_Double`);
       if (tc.tempo > 150) registerCandidate(tc.tempo / 2, w * 0.85, `Tempogram_${i}_Half`);
+      if (tc.tempo >= 132 && tc.tempo <= 215) {
+        registerCandidate((tc.tempo * 2) / 3, w * 0.5, `Tempogram_${i}_TwoThirds`);
+      }
     }
   }
 
-  // Peaks candidates (peak intervals)
   if (peaksResults && peaksResults.length > 0) {
     for (let i = 0; i < Math.min(peaksResults.length, 3); i++) {
       const pc = peaksResults[i];
       const conf = pc.confidence || 0.5;
       const w = (conf * 1.5) / (i + 1);
       registerCandidate(pc.tempo, w, `Peaks_${i}`);
+      if (pc.tempo >= 132 && pc.tempo <= 215) {
+        registerCandidate((pc.tempo * 2) / 3, w * 0.45, `Peaks_${i}_TwoThirds`);
+      }
     }
   }
 
-  // 5. Autocorrelation comb filter verification across genuine candidates
-  // This validates the harmonic periodic resonance of each candidate hypothesis
+  // Inject top distinct sub-bass comb peaks
+  let injectedBass = 0;
+  const pickedBassBpms: number[] = [];
+  for (const bs of bassSweepScores) {
+    if (pickedBassBpms.some((p) => Math.abs(p - bs.bpm) < 3.5)) continue;
+    pickedBassBpms.push(bs.bpm);
+    registerCandidate(bs.bpm, Math.max(0.8, 2.2 - injectedBass * 0.6), `SubBass_${injectedBass}`);
+    injectedBass++;
+    if (injectedBass >= 3) break;
+  }
+
+  // 5. Autocorrelation Comb Verification (combines Bass Onset periodicity + Full-band envelope)
+  const bassMetricsCache = new Map<number, BassPeriodicityMetrics>();
+
   for (const [key, entry] of candidateScores.entries()) {
     const clusterBpm = entry.totalWeight > 0 ? entry.weightedSum / entry.totalWeight : key;
     const djCandidate = snapToDjGrid(clusterBpm);
 
-    // Score against comb filter with both the raw cluster and the DJ grid quantized candidate
-    const autoScoreRaw = scoreTempoAutocorrelation(env, effectiveEnvRate, clusterBpm);
-    const autoScoreSnapped = scoreTempoAutocorrelation(env, effectiveEnvRate, djCandidate);
-    const autoScore = Math.max(autoScoreRaw, autoScoreSnapped);
+    const bassRaw = evaluateTempoPeriodicity(bassEnv, bassEnvRate, clusterBpm);
+    const bassSnapped = evaluateTempoPeriodicity(bassEnv, bassEnvRate, djCandidate);
+    const bestBass = bassSnapped.weighted >= bassRaw.weighted ? bassSnapped : bassRaw;
+    bassMetricsCache.set(djCandidate, bestBass);
 
-    if (autoScore > 0) {
-      // Prior curve gently favoring danceable tempo range [95, 145]
-      const tempoCenter = 124;
-      const tempoSpread = 45;
+    const fullRaw = evaluateTempoPeriodicity(env, effectiveEnvRate, clusterBpm);
+    const fullSnapped = evaluateTempoPeriodicity(env, effectiveEnvRate, djCandidate);
+    const bestFull = Math.max(fullRaw.weighted, fullSnapped.weighted);
+
+    const combinedAuto = bestBass.weighted * 0.68 + bestFull * 0.32;
+    if (combinedAuto > 0) {
+      // Gentle dance-tempo prior centered in the [92..134] sweet spot (still permits 174 DnB when bar periodicity dominates)
+      const tempoCenter = 118;
+      const tempoSpread = 34;
       const prior = Math.exp(-0.5 * Math.pow((djCandidate - tempoCenter) / tempoSpread, 2));
-      entry.score += autoScore * 12.0 * (0.6 + 0.4 * prior);
+      entry.score += combinedAuto * 5.0 * (0.55 + 0.45 * prior);
     }
   }
 
-  // Rank candidates
+  // Build initial ranked array
   const ranked = Array.from(candidateScores.entries())
     .map(([, data]) => {
       const clusterBpm = data.totalWeight > 0 ? data.weightedSum / data.totalWeight : data.rawTempos[0];
@@ -428,6 +596,39 @@ export async function detectBPM(
       return { bpm: djBpm, rawBpm: clusterBpm, score: data.score, sources: data.sources };
     })
     .sort((a, b) => b.score - a.score);
+
+  // 5.5. Explicit 3:2 Polyrhythm Resolver (fixes Afrobeats/Nigerian 112 BPM falsely read as 168 BPM)
+  // On a 4/4 track at T=112 BPM with 3:2 syncopation at 168 BPM:
+  //   - 4*tau_112 (2.14s) and 2*tau_112 (1.07s) align with true bar & half-bar kick downbeats.
+  //   - 4*tau_168 (1.43s = 2.67 beats of 112) falls OFF the 4/4 bar on sub-bass kicks.
+  // On a true fast 174 BPM DnB track, 174 has vastly stronger kick/snare periodicity (r1, r2, r4) than 116.
+  if (ranked.length >= 2) {
+    const top = ranked[0];
+    if (top.bpm >= 134 && top.bpm <= 212) {
+      const subTripleTarget = (top.bpm * 2) / 3;
+      const partner = ranked.find(
+        (c) =>
+          c !== top &&
+          c.bpm >= 86 &&
+          c.bpm <= 134 &&
+          Math.abs(c.bpm - subTripleTarget) <= 2.5
+      );
+      if (partner) {
+        const topBass = bassMetricsCache.get(top.bpm) || evaluateTempoPeriodicity(bassEnv, bassEnvRate, top.bpm);
+        const lowBass = bassMetricsCache.get(partner.bpm) || evaluateTempoPeriodicity(bassEnv, bassEnvRate, partner.bpm);
+
+        const topPhraseScore = topBass.r1 * 0.7 + topBass.r2 * 1.0 + topBass.r4 * 1.35 + topBass.r8 * 0.9;
+        const lowPhraseScore = lowBass.r1 * 0.7 + lowBass.r2 * 1.0 + lowBass.r4 * 1.35 + lowBass.r8 * 0.9;
+
+        // If the 2/3 tempo (e.g. 112 BPM) matches >= 82% of the 4/4 bass/bar periodicity of the 3/2 harmonic (168 BPM),
+        // it is overwhelmingly likely a 3:2 polyrhythmic groove whose true count is the lower tempo (112 BPM).
+        if (lowPhraseScore >= topPhraseScore * 0.82 && lowPhraseScore > 0.15) {
+          partner.score = Math.max(partner.score, top.score * 1.15);
+          ranked.sort((a, b) => b.score - a.score);
+        }
+      }
+    }
+  }
 
   let winningBpm = ranked.length > 0 ? ranked[0].bpm : 120.0;
 
@@ -454,7 +655,7 @@ export async function detectBPM(
     if (!distinctCandidates.some(dc => Math.abs(dc.bpm - roundBpm) < 1.0)) {
       distinctCandidates.push({
         bpm: roundBpm,
-        score: Number((r.score / maxScore).toFixed(2)),
+        score: Number(Math.min(1, r.score / maxScore).toFixed(2)),
       });
       if (distinctCandidates.length >= 4) break;
     }
@@ -474,7 +675,7 @@ export async function detectBPM(
     halfTimeBpm: Number((winningBpm / 2).toFixed(2)),
     doubleTimeBpm: Number((winningBpm * 2).toFixed(2)),
     candidates: distinctCandidates,
-    source: 'Multi-Engine Consensus (BeatRoot + Tempogram)',
+    source: 'Multi-Engine Consensus (BeatRoot + Tempogram + Bass Comb)',
   };
 }
 

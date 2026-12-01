@@ -114,6 +114,7 @@ public class AudioLibraryPlugin extends Plugin {
     private String pendingPermissionType = "audio";
     private String pendingConsentCallId;
     private Runnable pendingConsentAction;
+    private Runnable pendingConsentCleanup;
     private String pendingConsentMode = "delete";
     private String pendingFolderCallId;
     private String pendingRecordCallId;
@@ -218,25 +219,34 @@ public class AudioLibraryPlugin extends Plugin {
             result -> {
                 PluginCall savedCall = pendingConsentCallId != null ? bridge.getSavedCall(pendingConsentCallId) : null;
                 Runnable action = pendingConsentAction;
+                Runnable cleanup = pendingConsentCleanup;
                 String mode = pendingConsentMode;
                 pendingConsentCallId = null;
                 pendingConsentAction = null;
+                pendingConsentCleanup = null;
                 pendingConsentMode = "delete";
 
                 if (result != null && result.getResultCode() == Activity.RESULT_OK && action != null) {
                     executor.execute(action);
-                } else if (savedCall != null) {
-                    JSObject cancelledRes = new JSObject();
-                    if ("rename".equals(mode)) {
-                        cancelledRes.put("renamed", false);
-                    } else if ("move".equals(mode)) {
-                        cancelledRes.put("success", false);
-                    } else {
-                        cancelledRes.put("deleted", false);
+                } else {
+                    if (cleanup != null) {
+                        executor.execute(cleanup);
                     }
-                    cancelledRes.put("cancelled", true);
-                    savedCall.resolve(cancelledRes);
-                    bridge.releaseCall(savedCall);
+                    if (savedCall != null) {
+                        JSObject cancelledRes = new JSObject();
+                        if ("rename".equals(mode)) {
+                            cancelledRes.put("renamed", false);
+                        } else if ("metadata".equals(mode)) {
+                            cancelledRes.put("saved", false);
+                        } else if ("move".equals(mode)) {
+                            cancelledRes.put("success", false);
+                        } else {
+                            cancelledRes.put("deleted", false);
+                        }
+                        cancelledRes.put("cancelled", true);
+                        savedCall.resolve(cancelledRes);
+                        bridge.releaseCall(savedCall);
+                    }
                 }
             }
         );
@@ -1694,7 +1704,7 @@ public class AudioLibraryPlugin extends Plugin {
                     thumbDir.mkdirs();
                 }
 
-                File thumbFile = new File(thumbDir, "v_" + safeId + ".jpg");
+                File thumbFile = new File(thumbDir, "v2_" + safeId + ".jpg");
                 if (thumbFile.exists() && thumbFile.length() > 0) {
                     String path = thumbFile.getAbsolutePath();
                     JSObject cached = new JSObject();
@@ -1713,6 +1723,10 @@ public class AudioLibraryPlugin extends Plugin {
                     } catch (Exception ignored) {
                         bitmap = null;
                     }
+                    if (bitmap != null && isBitmapMostlyBlack(bitmap)) {
+                        bitmap.recycle();
+                        bitmap = null;
+                    }
                 }
 
                 if (bitmap == null) {
@@ -1723,9 +1737,43 @@ public class AudioLibraryPlugin extends Plugin {
                         } else {
                             retriever.setDataSource(getContext(), contentUri);
                         }
-                        bitmap = retriever.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        long durUs = 0L;
+                        try {
+                            String durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                            if (durStr != null) durUs = Math.max(0L, Long.parseLong(durStr) * 1000L);
+                        } catch (Exception ignored) {}
+
+                        long[] probeTimesUs = new long[] {
+                            1_000_000L,
+                            2_500_000L,
+                            durUs > 0 ? Math.max(100_000L, durUs / 10L) : 500_000L,
+                            durUs > 0 ? Math.max(100_000L, durUs / 3L) : 1_500_000L,
+                            0L
+                        };
+                        Bitmap fallbackBitmap = null;
+                        for (long tUs : probeTimesUs) {
+                            if (durUs > 0 && tUs > durUs) continue;
+                            Bitmap candidate = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            if (candidate == null) {
+                                candidate = retriever.getFrameAtTime(tUs);
+                            }
+                            if (candidate != null) {
+                                if (!isBitmapMostlyBlack(candidate)) {
+                                    if (fallbackBitmap != null && !fallbackBitmap.isRecycled()) {
+                                        fallbackBitmap.recycle();
+                                    }
+                                    bitmap = candidate;
+                                    break;
+                                }
+                                if (fallbackBitmap == null) {
+                                    fallbackBitmap = candidate;
+                                } else {
+                                    candidate.recycle();
+                                }
+                            }
+                        }
                         if (bitmap == null) {
-                            bitmap = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            bitmap = fallbackBitmap;
                         }
                     } catch (Exception ignored) {
                         bitmap = null;
@@ -1756,7 +1804,7 @@ public class AudioLibraryPlugin extends Plugin {
                     toSave = scaled;
                 }
 
-                File tmpFile = new File(thumbDir, "v_" + safeId + "_" + System.nanoTime() + ".tmp");
+                File tmpFile = new File(thumbDir, "v2_" + safeId + "_" + System.nanoTime() + ".tmp");
                 try (FileOutputStream out = new FileOutputStream(tmpFile)) {
                     toSave.compress(Bitmap.CompressFormat.JPEG, 78, out);
                     out.flush();
@@ -1784,6 +1832,27 @@ public class AudioLibraryPlugin extends Plugin {
                 }
             }
         });
+    }
+
+    private static boolean isBitmapMostlyBlack(Bitmap bmp) {
+        if (bmp == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) return true;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int steps = 6;
+        for (int iy = 1; iy < steps; iy++) {
+            int y = (h * iy) / steps;
+            for (int ix = 1; ix < steps; ix++) {
+                int x = (w * ix) / steps;
+                int px = bmp.getPixel(x, y);
+                int r = (px >> 16) & 0xff;
+                int g = (px >> 8) & 0xff;
+                int b = px & 0xff;
+                if (r + g + b >= 24) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     @PluginMethod
@@ -2781,13 +2850,37 @@ public class AudioLibraryPlugin extends Plugin {
         String savedDisplayPath;
         String mediaId = "vid-" + System.currentTimeMillis();
 
+        int metaW = 0;
+        int metaH = 0;
+        long metaDurMs = durationMs;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(sourceFile.getAbsolutePath());
+            String wStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            String hStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            String dStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (wStr != null) metaW = Math.max(0, Integer.parseInt(wStr));
+            if (hStr != null) metaH = Math.max(0, Integer.parseInt(hStr));
+            if (dStr != null) {
+                long parsedDur = Long.parseLong(dStr);
+                if (parsedDur > 0L) metaDurMs = parsedDur;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContext().getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.Video.Media.DISPLAY_NAME, finalFileName);
             values.put(MediaStore.Video.Media.TITLE, title);
             values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-            values.put(MediaStore.Video.Media.DURATION, durationMs);
+            values.put(MediaStore.Video.Media.DURATION, metaDurMs);
+            if (metaW > 0 && metaH > 0) {
+                values.put(MediaStore.Video.Media.WIDTH, metaW);
+                values.put(MediaStore.Video.Media.HEIGHT, metaH);
+            }
             values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Mo Vibe");
             values.put(MediaStore.Video.Media.IS_PENDING, 1);
 
@@ -2812,6 +2905,7 @@ public class AudioLibraryPlugin extends Plugin {
             ContentValues completed = new ContentValues();
             completed.put(MediaStore.MediaColumns.IS_PENDING, 0);
             resolver.update(itemUri, completed, null, null);
+            triggerMediaScanForUri(resolver, itemUri, "video/mp4");
 
             savedUri = itemUri.toString();
             String lastSeg = itemUri.getLastPathSegment();
@@ -3090,6 +3184,8 @@ public class AudioLibraryPlugin extends Plugin {
         String rawTitle = call.getString("title", "Mo Vibe Edited Video");
         Double durationMsObj = call.getDouble("durationMs", 0.0);
         String resolution = call.getString("resolution", "");
+        Boolean preferMp4Obj = call.getBoolean("preferMp4", true);
+        boolean preferMp4 = preferMp4Obj == null || preferMp4Obj;
 
         if (exportId == null) {
             call.reject("Missing exportId");
@@ -3107,19 +3203,49 @@ public class AudioLibraryPlugin extends Plugin {
         if (safeFileName.isEmpty()) {
             safeFileName = "beatpulse_edited.mp4";
         }
-        final String finalFileName = safeFileName;
+        final String initialFileName = safeFileName;
         final String resolvedMime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "video/mp4";
         final long durationMs = Math.max(100L, Math.round(durationMsObj != null ? durationMsObj : 0.0));
 
         executor.execute(() -> {
+            File fileToSave = tempFile;
+            File convertedMp4 = null;
+            String finalFileName = initialFileName;
+            String finalMime = resolvedMime;
             try {
+                boolean isWebmFile = resolvedMime.toLowerCase().contains("webm") || isWebmHeader(tempFile);
+                if (isWebmFile && (preferMp4 || finalFileName.toLowerCase().endsWith(".mp4"))) {
+                    convertedMp4 = File.createTempFile("movibe_mp4_", ".mp4", getContext().getCacheDir());
+                    try {
+                        VideoCompressorHelper.compressVideo(
+                            getContext(),
+                            Uri.fromFile(tempFile),
+                            convertedMp4,
+                            1920,
+                            4_500_000,
+                            null
+                        );
+                        if (convertedMp4.exists() && convertedMp4.length() > 0) {
+                            fileToSave = convertedMp4;
+                            finalMime = "video/mp4";
+                            if (finalFileName.toLowerCase().endsWith(".webm")) {
+                                finalFileName = finalFileName.substring(0, finalFileName.length() - 5) + ".mp4";
+                            } else if (!finalFileName.toLowerCase().endsWith(".mp4")) {
+                                finalFileName = finalFileName + ".mp4";
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Fall back cleanly to original file if hardware transcoder fails
+                    }
+                }
+
                 SavedVideoInfo saved = saveVideoToMediaStoreWithMime(
-                    tempFile,
+                    fileToSave,
                     finalFileName,
                     rawTitle != null && !rawTitle.isEmpty() ? rawTitle : finalFileName,
                     durationMs,
                     resolution,
-                    resolvedMime
+                    finalMime
                 );
 
                 if (getActivity() != null) {
@@ -3141,8 +3267,44 @@ public class AudioLibraryPlugin extends Plugin {
                     //noinspection ResultOfMethodCallIgnored
                     tempFile.delete();
                 }
+                if (convertedMp4 != null && convertedMp4.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    convertedMp4.delete();
+                }
             }
         });
+    }
+
+    private static boolean isWebmHeader(File f) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] hdr = new byte[4];
+            if (in.read(hdr) == 4) {
+                return (hdr[0] & 0xFF) == 0x1A
+                    && (hdr[1] & 0xFF) == 0x45
+                    && (hdr[2] & 0xFF) == 0xDF
+                    && (hdr[3] & 0xFF) == 0xA3;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void triggerMediaScanForUri(ContentResolver resolver, Uri itemUri, String mimeType) {
+        try (Cursor c = resolver.query(itemUri, new String[] { MediaStore.MediaColumns.DATA }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                if (idx >= 0) {
+                    String path = c.getString(idx);
+                    if (path != null && !path.isEmpty()) {
+                        MediaScannerConnection.scanFile(
+                            getContext(),
+                            new String[] { path },
+                            new String[] { mimeType },
+                            null
+                        );
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     private SavedVideoInfo saveVideoToMediaStoreWithMime(
@@ -3158,13 +3320,37 @@ public class AudioLibraryPlugin extends Plugin {
         String savedDisplayPath;
         String mediaId = "vid-" + System.currentTimeMillis();
 
+        int metaW = 0;
+        int metaH = 0;
+        long metaDurMs = durationMs;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(sourceFile.getAbsolutePath());
+            String wStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            String hStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            String dStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (wStr != null) metaW = Math.max(0, Integer.parseInt(wStr));
+            if (hStr != null) metaH = Math.max(0, Integer.parseInt(hStr));
+            if (dStr != null) {
+                long parsedDur = Long.parseLong(dStr);
+                if (parsedDur > 0L) metaDurMs = parsedDur;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContext().getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.Video.Media.DISPLAY_NAME, finalFileName);
             values.put(MediaStore.Video.Media.TITLE, title);
             values.put(MediaStore.Video.Media.MIME_TYPE, mimeType);
-            values.put(MediaStore.Video.Media.DURATION, durationMs);
+            values.put(MediaStore.Video.Media.DURATION, metaDurMs);
+            if (metaW > 0 && metaH > 0) {
+                values.put(MediaStore.Video.Media.WIDTH, metaW);
+                values.put(MediaStore.Video.Media.HEIGHT, metaH);
+            }
             values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Mo Vibe");
             values.put(MediaStore.Video.Media.IS_PENDING, 1);
 
@@ -3206,6 +3392,7 @@ public class AudioLibraryPlugin extends Plugin {
             ContentValues completed = new ContentValues();
             completed.put(MediaStore.MediaColumns.IS_PENDING, 0);
             resolver.update(itemUri, completed, null, null);
+            triggerMediaScanForUri(resolver, itemUri, mimeType);
 
             savedUri = itemUri.toString();
             String lastSeg = itemUri.getLastPathSegment();
@@ -3608,6 +3795,434 @@ public class AudioLibraryPlugin extends Plugin {
                 call.reject("Rename failed: " + e.getMessage(), e);
             }
         });
+    }
+
+    @PluginMethod
+    public void saveAudioMetadata(PluginCall call) {
+        String uriStr = call.getString("uri", "");
+        String trackId = call.getString("id", "");
+        String title = call.getString("title", "").trim();
+        String displayName = call.getString("displayName", "").trim();
+        String artist = call.getString("artist", "");
+        String albumArtist = call.getString("albumArtist", "");
+        String album = call.getString("album", "");
+        String grouping = call.getString("grouping", "");
+        String composer = call.getString("composer", "");
+        String comments = call.getString("comments", "");
+        String genre = call.getString("genre", "");
+        String year = call.getString("year", "");
+        String trackNumber = call.getString("trackNumber", "");
+        String trackTotal = call.getString("trackTotal", "");
+        String discNumber = call.getString("discNumber", "");
+        String discTotal = call.getString("discTotal", "");
+        String bpm = call.getString("bpm", "");
+        boolean partOfCompilation = Boolean.TRUE.equals(call.getBoolean("partOfCompilation", false));
+        String artworkDataUrl = call.getString("artworkDataUrl", null);
+        boolean removeArtwork = Boolean.TRUE.equals(call.getBoolean("removeArtwork", false));
+
+        if (uriStr == null || uriStr.isEmpty() || (title.isEmpty() && displayName.isEmpty())) {
+            call.reject("Missing audio URI or title");
+            return;
+        }
+
+        final String resolvedTitle = !title.isEmpty() ? title : displayName;
+        final Uri targetUri = Uri.parse(uriStr);
+        final ContentResolver resolver = getContext().getContentResolver();
+
+        executor.execute(() -> {
+            File srcTmp = null;
+            File taggedTmp = null;
+            boolean transferredOwnership = false;
+            try {
+                String existingDisplayName = "";
+                String diskPath = null;
+                if ("file".equals(targetUri.getScheme()) && targetUri.getPath() != null) {
+                    diskPath = targetUri.getPath();
+                    existingDisplayName = new File(diskPath).getName();
+                } else {
+                    try (Cursor c = resolver.query(
+                        targetUri,
+                        new String[] { MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME },
+                        null, null, null
+                    )) {
+                        if (c != null && c.moveToFirst()) {
+                            int dCol = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                            int nCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                            if (dCol >= 0) diskPath = c.getString(dCol);
+                            if (nCol >= 0 && c.getString(nCol) != null) existingDisplayName = c.getString(nCol);
+                        }
+                    } catch (Exception ignored) {
+                        // ignore projection restriction
+                    }
+                }
+
+                String extHintSource = !displayName.isEmpty()
+                    ? displayName
+                    : (!existingDisplayName.isEmpty() ? existingDisplayName : (diskPath != null ? diskPath : uriStr));
+                String extWithDot = extractExtWithDot(extHintSource, ".mp3");
+                String finalDisplay = sanitizeOutputFileName(
+                    !displayName.isEmpty() ? displayName : resolvedTitle,
+                    extWithDot
+                );
+
+                AudioTagWriter.TagMetadata meta = new AudioTagWriter.TagMetadata();
+                meta.title = resolvedTitle;
+                meta.artist = artist != null ? artist : "";
+                meta.albumArtist = albumArtist != null ? albumArtist : "";
+                meta.album = album != null ? album : "";
+                meta.grouping = grouping != null ? grouping : "";
+                meta.composer = composer != null ? composer : "";
+                meta.comments = comments != null ? comments : "";
+                meta.genre = genre != null ? genre : "";
+                meta.year = year != null ? year : "";
+                meta.trackNumber = trackNumber != null ? trackNumber : "";
+                meta.trackTotal = trackTotal != null ? trackTotal : "";
+                meta.discNumber = discNumber != null ? discNumber : "";
+                meta.discTotal = discTotal != null ? discTotal : "";
+                meta.bpm = bpm != null ? bpm : "";
+                meta.partOfCompilation = partOfCompilation;
+
+                byte[] newArtJpeg = (!removeArtwork && artworkDataUrl != null && !artworkDataUrl.isEmpty())
+                    ? AudioTagWriter.decodeDataUrlToJpegBytes(artworkDataUrl)
+                    : null;
+
+                File cacheDir = getContext().getCacheDir();
+                srcTmp = new File(cacheDir, "tag_src_" + System.nanoTime() + extWithDot);
+                taggedTmp = new File(cacheDir, "tag_out_" + System.nanoTime() + extWithDot);
+
+                try (InputStream in = openUriInputStream(resolver, targetUri);
+                     FileOutputStream out = new FileOutputStream(srcTmp)) {
+                    if (in == null) {
+                        throw new IllegalStateException("Unable to read audio file");
+                    }
+                    byte[] buf = new byte[65536];
+                    int len;
+                    while ((len = in.read(buf)) != -1) {
+                        out.write(buf, 0, len);
+                    }
+                    out.flush();
+                }
+
+                AudioTagWriter.WriteOutcome outcome = AudioTagWriter.writeTags(
+                    srcTmp,
+                    taggedTmp,
+                    finalDisplay,
+                    meta,
+                    newArtJpeg,
+                    removeArtwork
+                );
+                if (srcTmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    srcTmp.delete();
+                }
+                srcTmp = null;
+
+                final boolean embeddedWritten = outcome.embeddedTagsWritten
+                    && taggedTmp.exists()
+                    && taggedTmp.length() > 0L;
+                final byte[] effectiveArt = outcome.effectiveJpegArtwork;
+                if (!embeddedWritten && taggedTmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    taggedTmp.delete();
+                }
+
+                final File preparedTaggedFile = embeddedWritten ? taggedTmp : null;
+                final String initialDiskPath = diskPath;
+
+                if ("file".equals(targetUri.getScheme()) && initialDiskPath != null) {
+                    File oldFile = new File(initialDiskPath);
+                    File destFile = (oldFile.getParentFile() != null && !oldFile.getName().equals(finalDisplay))
+                        ? new File(oldFile.getParentFile(), finalDisplay)
+                        : oldFile;
+
+                    if (preparedTaggedFile != null) {
+                        File stageFile = new File(destFile.getParentFile(), ".tmp_movibe_" + System.nanoTime() + extWithDot);
+                        try (FileInputStream in = new FileInputStream(preparedTaggedFile);
+                             FileOutputStream out = new FileOutputStream(stageFile)) {
+                            byte[] buf = new byte[65536];
+                            int len;
+                            while ((len = in.read(buf)) != -1) {
+                                out.write(buf, 0, len);
+                            }
+                            out.flush();
+                        }
+                        if (destFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            destFile.delete();
+                        }
+                        if (!stageFile.renameTo(destFile)) {
+                            try (FileInputStream in = new FileInputStream(stageFile);
+                                 FileOutputStream out = new FileOutputStream(destFile, false)) {
+                                byte[] buf = new byte[65536];
+                                int len;
+                                while ((len = in.read(buf)) != -1) {
+                                    out.write(buf, 0, len);
+                                }
+                                out.flush();
+                            }
+                            if (stageFile.exists()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                stageFile.delete();
+                            }
+                        }
+                        if (!oldFile.getAbsolutePath().equals(destFile.getAbsolutePath()) && oldFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            oldFile.delete();
+                        }
+                    } else if (!oldFile.getAbsolutePath().equals(destFile.getAbsolutePath()) && oldFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        oldFile.renameTo(destFile);
+                    }
+
+                    String updatedUriStr = Uri.fromFile(destFile).toString();
+                    String[] scanPaths = oldFile.getAbsolutePath().equals(destFile.getAbsolutePath())
+                        ? new String[] { destFile.getAbsolutePath() }
+                        : new String[] { oldFile.getAbsolutePath(), destFile.getAbsolutePath() };
+                    scanPathsBlocking(scanPaths);
+
+                    File thumbFile = AudioArtworkHelper.updateCachedArtwork(
+                        getContext(),
+                        trackId,
+                        updatedUriStr,
+                        effectiveArt,
+                        removeArtwork
+                    );
+                    JSObject res = buildSaveMetadataResponse(
+                        embeddedWritten,
+                        effectiveArt != null && effectiveArt.length > 0 && !removeArtwork,
+                        updatedUriStr,
+                        resolvedTitle,
+                        destFile.getName(),
+                        artist != null ? artist : "",
+                        album != null ? album : "",
+                        thumbFile
+                    );
+                    call.resolve(res);
+                    return;
+                }
+
+                final Runnable applyContentMetadataWrite = () -> {
+                    boolean wroteBytesDirect = false;
+                    SecurityException deferredSecEx = null;
+                    if (preparedTaggedFile != null) {
+                        try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(targetUri, "rw")) {
+                            if (pfd != null) {
+                                try (FileInputStream in = new FileInputStream(preparedTaggedFile);
+                                     FileOutputStream out = new FileOutputStream(pfd.getFileDescriptor())) {
+                                    out.getChannel().position(0);
+                                    out.getChannel().truncate(0);
+                                    byte[] buf = new byte[65536];
+                                    int len;
+                                    while ((len = in.read(buf)) != -1) {
+                                        out.write(buf, 0, len);
+                                    }
+                                    out.flush();
+                                    out.getFD().sync();
+                                    wroteBytesDirect = true;
+                                }
+                            }
+                        } catch (SecurityException secEx) {
+                            deferredSecEx = secEx;
+                        } catch (Exception ignored) {
+                            // fallback below if external storage manager is granted
+                        }
+                    }
+
+                    if (!wroteBytesDirect && preparedTaggedFile != null
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        && Environment.isExternalStorageManager()
+                        && initialDiskPath != null) {
+                        File diskFile = new File(initialDiskPath);
+                        if (diskFile.exists() && diskFile.canWrite()) {
+                            try (FileInputStream in = new FileInputStream(preparedTaggedFile);
+                                 FileOutputStream out = new FileOutputStream(diskFile, false)) {
+                                byte[] buf = new byte[65536];
+                                int len;
+                                while ((len = in.read(buf)) != -1) {
+                                    out.write(buf, 0, len);
+                                }
+                                out.flush();
+                                wroteBytesDirect = true;
+                                deferredSecEx = null;
+                            } catch (Exception ignored) {}
+                        }
+                    }
+
+                    if (deferredSecEx != null) {
+                        throw deferredSecEx;
+                    }
+
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Audio.Media.TITLE, resolvedTitle);
+                    cv.put(MediaStore.Audio.Media.DISPLAY_NAME, finalDisplay);
+                    cv.put(MediaStore.Audio.Media.ARTIST, artist != null ? artist : "");
+                    cv.put(MediaStore.Audio.Media.ALBUM, album != null ? album : "");
+                    try {
+                        resolver.update(targetUri, cv, null, null);
+                    } catch (SecurityException secEx) {
+                        if (!wroteBytesDirect) {
+                            throw secEx;
+                        }
+                    }
+
+                    String refreshedPath = initialDiskPath;
+                    String refreshedDisplay = finalDisplay;
+                    try (Cursor c = resolver.query(
+                        targetUri,
+                        new String[] { MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME },
+                        null, null, null
+                    )) {
+                        if (c != null && c.moveToFirst()) {
+                            int dCol = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                            int nCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                            if (dCol >= 0 && c.getString(dCol) != null) refreshedPath = c.getString(dCol);
+                            if (nCol >= 0 && c.getString(nCol) != null) refreshedDisplay = c.getString(nCol);
+                        }
+                    } catch (Exception ignored) {}
+
+                    if (refreshedPath != null && !refreshedPath.isEmpty()) {
+                        scanPathsBlocking(new String[] { refreshedPath });
+                    }
+
+                    File thumbFile = AudioArtworkHelper.updateCachedArtwork(
+                        getContext(),
+                        trackId,
+                        targetUri.toString(),
+                        effectiveArt,
+                        removeArtwork
+                    );
+                    JSObject res = buildSaveMetadataResponse(
+                        embeddedWritten,
+                        effectiveArt != null && effectiveArt.length > 0 && !removeArtwork,
+                        targetUri.toString(),
+                        resolvedTitle,
+                        refreshedDisplay,
+                        artist != null ? artist : "",
+                        album != null ? album : "",
+                        thumbFile
+                    );
+                    call.resolve(res);
+                };
+
+                try {
+                    applyContentMetadataWrite.run();
+                } catch (SecurityException secEx) {
+                    Runnable cleanup = () -> {
+                        if (preparedTaggedFile != null && preparedTaggedFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            preparedTaggedFile.delete();
+                        }
+                    };
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getActivity() != null) {
+                        transferredOwnership = true;
+                        bridge.saveCall(call);
+                        pendingConsentCallId = call.getCallbackId();
+                        pendingConsentMode = "metadata";
+                        pendingConsentCleanup = cleanup;
+                        pendingConsentAction = () -> {
+                            try {
+                                applyContentMetadataWrite.run();
+                            } catch (Exception ex) {
+                                call.reject("Could not embed metadata: " + ex.getMessage(), ex);
+                            } finally {
+                                cleanup.run();
+                                bridge.releaseCall(call);
+                            }
+                        };
+                        IntentSender sender = MediaStore.createWriteRequest(
+                            resolver,
+                            Collections.singletonList(targetUri)
+                        ).getIntentSender();
+                        getActivity().runOnUiThread(() ->
+                            mediaConsentLauncher.launch(new IntentSenderRequest.Builder(sender).build())
+                        );
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        && secEx instanceof RecoverableSecurityException
+                        && getActivity() != null) {
+                        transferredOwnership = true;
+                        bridge.saveCall(call);
+                        pendingConsentCallId = call.getCallbackId();
+                        pendingConsentMode = "metadata";
+                        pendingConsentCleanup = cleanup;
+                        pendingConsentAction = () -> {
+                            try {
+                                applyContentMetadataWrite.run();
+                            } catch (Exception ex) {
+                                call.reject("Could not embed metadata: " + ex.getMessage(), ex);
+                            } finally {
+                                cleanup.run();
+                                bridge.releaseCall(call);
+                            }
+                        };
+                        IntentSender sender = ((RecoverableSecurityException) secEx)
+                            .getUserAction()
+                            .getActionIntent()
+                            .getIntentSender();
+                        getActivity().runOnUiThread(() ->
+                            mediaConsentLauncher.launch(new IntentSenderRequest.Builder(sender).build())
+                        );
+                    } else {
+                        call.reject("Write permission required to embed tags: " + secEx.getMessage(), secEx);
+                    }
+                }
+            } catch (Exception e) {
+                call.reject("Could not save track metadata: " + e.getMessage(), e);
+            } finally {
+                if (srcTmp != null && srcTmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    srcTmp.delete();
+                }
+                if (!transferredOwnership && taggedTmp != null && taggedTmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    taggedTmp.delete();
+                }
+            }
+        });
+    }
+
+    private void scanPathsBlocking(String[] paths) {
+        if (paths == null || paths.length == 0) return;
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(paths.length);
+        try {
+            MediaScannerConnection.scanFile(
+                getContext(),
+                paths,
+                null,
+                (p, uri) -> latch.countDown()
+            );
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {
+            // ignore scan timeout
+        }
+    }
+
+    private JSObject buildSaveMetadataResponse(
+        boolean embeddedTagsWritten,
+        boolean hasEmbeddedArt,
+        String uri,
+        String title,
+        String displayName,
+        String artist,
+        String album,
+        File thumbFile
+    ) {
+        JSObject res = new JSObject();
+        res.put("saved", true);
+        res.put("embeddedTagsWritten", embeddedTagsWritten);
+        res.put("hasEmbeddedArt", hasEmbeddedArt);
+        res.put("uri", uri);
+        res.put("title", title);
+        res.put("displayName", displayName);
+        res.put("artist", artist);
+        res.put("album", album);
+        if (thumbFile != null && thumbFile.exists() && thumbFile.length() > 0L) {
+            String fp = thumbFile.getAbsolutePath();
+            res.put("filePath", fp);
+            res.put("localUrl", bridge.getLocalUrl() + Bridge.CAPACITOR_FILE_START + fp);
+        } else {
+            res.put("localUrl", "");
+        }
+        return res;
     }
 
     @PluginMethod

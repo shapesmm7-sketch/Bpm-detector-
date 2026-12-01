@@ -1,44 +1,53 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   HardDrive,
-  Mail,
   FolderOpen,
   ShieldCheck,
   ArrowLeft,
   ChevronRight,
-  FileText,
   Settings,
-  Sparkles,
   Copy,
   ShieldAlert,
   X,
   Loader2,
+  MessageCircle,
+  Share2,
+  ExternalLink,
 } from 'lucide-react';
-import { isNativeAndroid } from '../plugins/audioLibrary';
+import {
+  AudioLibrary,
+  isNativeAndroid,
+  resolvePlayableAudioUrl,
+} from '../plugins/audioLibrary';
 import {
   AllFilesAccessStatus,
+  PhoneFileItem,
   PhoneManager,
   formatBytes,
   formatShortDate,
+  formatShortDateTime,
 } from '../plugins/phoneManager';
 import {
   CachedPhoneIndexState,
+  PhoneIndexSyncMode,
   clearCachedPhoneIndex,
   getCachedPhoneIndexState,
   subscribePhoneIndexCache,
   syncCachedPhoneIndex,
 } from '../utils/fileIndexCache';
+import { getWebStoredEntry, triggerWebBlobDownload } from '../utils/localStorageAnalyzer';
 import {
-  ConnectedEmailAccount,
-  getConnectedEmailAccounts,
-  subscribeConnectedAccounts,
-} from '../utils/emailAuthAndApi';
+  FileTypeThumbnail,
+  MediaThumbnail,
+  formatVideoDurationShort,
+  isImageFileItem,
+  isVideoFileItem,
+} from './phone-manager/MediaThumbnail';
 import { StorageManagerView, StorageSubTool } from './phone-manager/StorageManagerView';
-import { EmailManagerView } from './phone-manager/EmailManagerView';
 import { FileManagerView } from './phone-manager/FileManagerView';
 import { PrivacyToolsView } from './phone-manager/PrivacyToolsView';
 
-type PhoneManagerScreen = 'home' | 'storage' | 'email' | 'files' | 'privacy';
+type PhoneManagerScreen = 'home' | 'storage' | 'files' | 'privacy';
 
 interface PhoneManagerSectionProps {
   isActiveTab: boolean;
@@ -56,9 +65,9 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
   const [allFilesDismissed, setAllFilesDismissed] = useState(false);
   const [permissionRefreshKey, setPermissionRefreshKey] = useState(0);
   const lastAllFilesGrantedRef = useRef<boolean | null>(null);
-  const [connectedAccounts, setConnectedAccounts] = useState<ConnectedEmailAccount[]>(() =>
-    getConnectedEmailAccounts()
-  );
+  const [recentPreviewItem, setRecentPreviewItem] = useState<PhoneFileItem | null>(null);
+  const [recentPreviewUrl, setRecentPreviewUrl] = useState<string>('');
+  const [recentPreviewLoading, setRecentPreviewLoading] = useState(false);
 
   const summary = indexState.summary;
 
@@ -66,18 +75,97 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
     const unsubIndex = subscribePhoneIndexCache((next) => {
       setIndexState(next);
     });
-    const unsubAccounts = subscribeConnectedAccounts(() => {
-      setConnectedAccounts(getConnectedEmailAccounts());
-    });
     return () => {
       unsubIndex();
-      unsubAccounts();
     };
   }, []);
 
-  const refreshSummary = async (forceRefresh = false) => {
+  useEffect(() => {
+    if (!recentPreviewItem) {
+      setRecentPreviewUrl('');
+      setRecentPreviewLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let createdBlobUrl = '';
+    const mediaKind = isVideoFileItem(recentPreviewItem) ? 'video' : 'image';
+    setRecentPreviewLoading(true);
+    setRecentPreviewUrl('');
+
+    const resolvePreview = async () => {
+      try {
+        if (!isNativeAndroid()) {
+          const entry = getWebStoredEntry(recentPreviewItem.id);
+          if (entry && !cancelled) {
+            createdBlobUrl = URL.createObjectURL(entry.file);
+            setRecentPreviewUrl(createdBlobUrl);
+          }
+          return;
+        }
+        const prepared = await AudioLibrary.prepareMediaFile({
+          uri: recentPreviewItem.uri,
+          displayName: recentPreviewItem.name,
+          mediaKind,
+          keepAlive: true,
+        });
+        if (!cancelled) {
+          setRecentPreviewUrl(resolvePlayableAudioUrl(prepared));
+        }
+      } catch {
+        if (!cancelled) setRecentPreviewUrl('');
+      } finally {
+        if (!cancelled) setRecentPreviewLoading(false);
+      }
+    };
+
+    void resolvePreview();
+    return () => {
+      cancelled = true;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
+  }, [recentPreviewItem]);
+
+  const handleOpenRecentItem = async (item: PhoneFileItem) => {
+    if (isImageFileItem(item) || isVideoFileItem(item)) {
+      setRecentPreviewItem(item);
+      return;
+    }
     try {
-      await syncCachedPhoneIndex(forceRefresh);
+      if (isNativeAndroid()) {
+        await PhoneManager.openFileItem({ uri: item.uri, mimeType: item.mimeType });
+      } else {
+        const entry = getWebStoredEntry(item.id);
+        if (entry) triggerWebBlobDownload(entry.file, item.name);
+      }
+    } catch {
+      // ignore unavailable viewer error
+    }
+  };
+
+  const handleShareRecentItem = async (item: PhoneFileItem) => {
+    try {
+      if (isNativeAndroid()) {
+        await PhoneManager.shareFileItem({
+          uri: item.uri,
+          mimeType: item.mimeType,
+          title: `Share ${item.name}`,
+        });
+      } else {
+        const entry = getWebStoredEntry(item.id);
+        if (entry && navigator.share) {
+          await navigator.share({ title: item.name, files: [entry.file] });
+        } else if (entry) {
+          triggerWebBlobDownload(entry.file, item.name);
+        }
+      }
+    } catch {
+      // ignore cancelled share
+    }
+  };
+
+  const refreshSummary = async (modeOrForce: PhoneIndexSyncMode | boolean = 'cached') => {
+    try {
+      await syncCachedPhoneIndex(modeOrForce);
     } catch {
       // ignore initial read error until permission granted
     }
@@ -93,7 +181,7 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
       if (status.granted && prev === false) {
         clearCachedPhoneIndex();
         setPermissionRefreshKey((k) => k + 1);
-        await refreshSummary(true);
+        await refreshSummary('full');
       }
     } catch {
       // keep UI responsive even if check fails
@@ -110,7 +198,7 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
       if (res.granted && prev !== true) {
         clearCachedPhoneIndex();
         setPermissionRefreshKey((k) => k + 1);
-        await refreshSummary(true);
+        await refreshSummary('full');
       }
     } catch {
       // Permission denial or canceled settings flow should never crash
@@ -133,7 +221,7 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
       if (ev.granted && prev !== true) {
         clearCachedPhoneIndex();
         setPermissionRefreshKey((k) => k + 1);
-        void refreshSummary(true);
+        void refreshSummary('full');
       }
     }).then((h) => {
       allFilesHandle = h;
@@ -155,19 +243,34 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isActiveTab) {
-      void syncAllFilesStatus();
-      if (!getCachedPhoneIndexState().ready) {
-        void refreshSummary(false);
+    const handleMediaRefresh = () => {
+      if (isActiveTab) {
+        void syncAllFilesStatus();
+        const idx = getCachedPhoneIndexState();
+        if (!idx.ready || Date.now() - idx.indexedAt > 4000) {
+          void refreshSummary(idx.ready ? 'incremental' : 'cached');
+        }
       }
-      setConnectedAccounts(getConnectedEmailAccounts());
-    }
+    };
+    window.addEventListener('movibe:media-refresh', handleMediaRefresh);
+    return () => {
+      window.removeEventListener('movibe:media-refresh', handleMediaRefresh);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveTab]);
 
-  const syncEmailAccounts = () => {
-    setConnectedAccounts(getConnectedEmailAccounts());
-  };
+  useEffect(() => {
+    if (isActiveTab) {
+      void syncAllFilesStatus();
+      const idx = getCachedPhoneIndexState();
+      if (!idx.ready) {
+        void refreshSummary('cached');
+      } else if (Date.now() - idx.indexedAt > 15000) {
+        void refreshSummary('incremental');
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveTab]);
 
   const allFilesGranted = Boolean(allFilesStatus?.granted ?? summary?.hasAllFilesAccess);
 
@@ -192,21 +295,10 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
     {
       id: 'storage',
       title: 'Storage Manager',
-      description: 'Analyzer, SHA-256 duplicates, WhatsApp & Downloads cleaner, Photo/Video compressor',
+      description: 'Browse Photos, Videos, Audio, Documents & Downloads, find duplicates & clean WhatsApp',
       metric: summary && summary.totalBytes > 0 ? `${usedPercent}% used` : 'Local Storage',
       icon: <HardDrive className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />,
       accentBg: 'bg-emerald-500/10 border-emerald-500/20',
-    },
-    {
-      id: 'email',
-      title: 'Email Manager',
-      description: 'Official OAuth inbox cleanup, bulk trash/archive, large attachments & unsubscribe review',
-      metric:
-        connectedAccounts.length > 0
-          ? `${connectedAccounts.length} connected`
-          : 'No accounts linked',
-      icon: <Mail className="w-5 h-5 text-blue-600 dark:text-blue-400" />,
-      accentBg: 'bg-blue-500/10 border-blue-500/20',
     },
     {
       id: 'files',
@@ -231,13 +323,11 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
   const screenTitle =
     screen === 'storage'
       ? 'Storage Manager'
-      : screen === 'email'
-        ? 'Email Manager'
-        : screen === 'files'
-          ? 'File Manager'
-          : screen === 'privacy'
-            ? 'Privacy Tools'
-            : 'Phone Manager';
+      : screen === 'files'
+        ? 'File Manager'
+        : screen === 'privacy'
+          ? 'Privacy Tools'
+          : 'Phone Manager';
 
   return (
     <div className="space-y-5">
@@ -259,7 +349,7 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
               {screenTitle}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Manage device storage, email accounts, local files, and privacy shortcuts in one workspace
+              Manage device storage, local files, and privacy shortcuts in one workspace
             </p>
           </div>
         </div>
@@ -313,7 +403,7 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
           )}
 
           {/* Quick Status Summary Row */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-500 dark:text-slate-400">
@@ -334,24 +424,6 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
               </div>
             </div>
 
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-1.5">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block">
-                Connected Email Accounts
-              </span>
-              <p className="text-sm font-bold text-slate-900 dark:text-white">
-                {connectedAccounts.length > 0
-                  ? connectedAccounts.map((a) => a.email).join(', ')
-                  : 'None connected yet'}
-              </p>
-              <button
-                type="button"
-                onClick={() => setScreen('email')}
-                className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-              >
-                {connectedAccounts.length > 0 ? 'Manage Gmail →' : 'Connect Gmail →'}
-              </button>
-            </div>
-
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2">
               <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block">
                 Quick Privacy & Cleanup Shortcuts
@@ -367,11 +439,11 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => openStorageTool('recommendations')}
+                  onClick={() => openStorageTool('whatsapp')}
                   className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                 >
-                  <Sparkles className="w-3 h-3 text-amber-500" />
-                  <span>Cleanup Tips</span>
+                  <MessageCircle className="w-3 h-3 text-emerald-500" />
+                  <span>WhatsApp</span>
                 </button>
                 <button
                   type="button"
@@ -385,8 +457,8 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
             </div>
           </div>
 
-          {/* Four Main Tool Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {/* Main Tool Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {toolCards.map((card) => (
               <button
                 key={card.id}
@@ -442,24 +514,37 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {summary.recentFiles.slice(0, 6).map((f) => (
-                  <div key={f.uri} className="py-2 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {f.name}
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {f.category} · {formatShortDate(f.dateModified)}
-                        </p>
+                {summary.recentFiles.slice(0, 8).map((f) => {
+                  const durLabel = isVideoFileItem(f) ? formatVideoDurationShort(f.durationMs) : '';
+                  const metaLine = [
+                    f.category,
+                    f.dateModified > 0 ? formatShortDateTime(f.dateModified) : formatShortDate(f.dateModified),
+                    ...(durLabel ? [durLabel] : []),
+                  ].join(' · ');
+                  return (
+                    <button
+                      key={f.uri}
+                      type="button"
+                      onClick={() => void handleOpenRecentItem(f)}
+                      className="w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-950/40 px-1 rounded-xl cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <FileTypeThumbnail item={f} className="w-11 h-11 rounded-xl" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {f.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {metaLine}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                    <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300 shrink-0">
-                      {formatBytes(f.size)}
-                    </span>
-                  </div>
-                ))}
+                      <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                        {formatBytes(f.size)}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -470,23 +555,16 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
         <StorageManagerView
           initialTool={storageInitialTool}
           summary={summary}
-          onRefreshSummary={() => refreshSummary(true)}
+          onRefreshSummary={(forceFull) => refreshSummary(forceFull ? 'full' : 'incremental')}
           allFilesGranted={allFilesGranted}
           onRequestAllFilesAccess={handleRequestAllFilesAccess}
           refreshKey={permissionRefreshKey}
         />
       )}
 
-      {screen === 'email' && (
-        <EmailManagerView
-          accounts={connectedAccounts}
-          onAccountsChanged={syncEmailAccounts}
-        />
-      )}
-
       {screen === 'files' && (
         <FileManagerView
-          onStorageMutated={() => refreshSummary(true)}
+          onStorageMutated={() => refreshSummary('incremental')}
           allFilesGranted={allFilesGranted}
           onRequestAllFilesAccess={handleRequestAllFilesAccess}
           refreshKey={permissionRefreshKey}
@@ -494,6 +572,87 @@ export const PhoneManagerSection: React.FC<PhoneManagerSectionProps> = ({
       )}
 
       {screen === 'privacy' && <PrivacyToolsView />}
+
+      {/* Recent Files Photo / Video Preview Lightbox */}
+      {recentPreviewItem && (
+        <div className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-white/10">
+            <button
+              type="button"
+              onClick={() => setRecentPreviewItem(null)}
+              className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
+              aria-label="Close preview"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <div className="min-w-0 flex-1 text-center">
+              <p className="text-xs sm:text-sm font-semibold truncate">{recentPreviewItem.name}</p>
+              <p className="text-[11px] text-white/65 tabular-nums truncate">
+                {formatBytes(recentPreviewItem.size)}
+                {recentPreviewItem.dateModified > 0 ? ` · ${formatShortDate(recentPreviewItem.dateModified)}` : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleShareRecentItem(recentPreviewItem)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                title="Share"
+                aria-label="Share"
+              >
+                <Share2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  isNativeAndroid() &&
+                  void PhoneManager.openFileItem({
+                    uri: recentPreviewItem.uri,
+                    mimeType: recentPreviewItem.mimeType,
+                  })
+                }
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                title="Open with external app"
+                aria-label="Open with external app"
+              >
+                <ExternalLink className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="relative flex-1 min-h-0 flex items-center justify-center p-2 sm:p-6">
+            {recentPreviewLoading ? (
+              <div className="flex flex-col items-center gap-2 text-xs text-white/75">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+                <span>Loading preview...</span>
+              </div>
+            ) : recentPreviewUrl ? (
+              isVideoFileItem(recentPreviewItem) ? (
+                <video
+                  key={recentPreviewUrl}
+                  src={recentPreviewUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-w-full max-h-full rounded-xl bg-black"
+                />
+              ) : (
+                <img
+                  key={recentPreviewUrl}
+                  src={recentPreviewUrl}
+                  alt={recentPreviewItem.name}
+                  referrerPolicy="no-referrer"
+                  className="max-w-full max-h-full object-contain rounded-lg"
+                />
+              )
+            ) : (
+              <div className="w-48 h-48 rounded-2xl overflow-hidden border border-white/15">
+                <MediaThumbnail item={recentPreviewItem} iconSizeClass="w-12 h-12" />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

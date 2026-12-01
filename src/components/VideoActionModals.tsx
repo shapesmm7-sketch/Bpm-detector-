@@ -717,9 +717,9 @@ export const VideoConverterModal: React.FC<VideoConverterModalProps> = ({
 
       await new Promise<void>((resolve, reject) => {
         if (!tempVideo) return reject(new Error('Missing player'));
-        const onLoaded = () => resolve();
+        const onReady = () => resolve();
         const onErr = () => reject(new Error('Could not decode video for conversion.'));
-        tempVideo.addEventListener('loadedmetadata', onLoaded, { once: true });
+        tempVideo.addEventListener('loadeddata', onReady, { once: true });
         tempVideo.addEventListener('error', onErr, { once: true });
       });
 
@@ -787,6 +787,10 @@ export const VideoConverterModal: React.FC<VideoConverterModalProps> = ({
       });
 
       const totalDur = Math.max(0.1, tempVideo.duration || (video.durationMs || 1000) / 1000);
+      // Paint real decoded frame 0 onto canvas before starting MediaRecorder so thumbnail is never black
+      ctx.drawImage(tempVideo, 0, 0, outW, outH);
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+
       recorder.start(250);
       await tempVideo.play();
 
@@ -812,20 +816,24 @@ export const VideoConverterModal: React.FC<VideoConverterModalProps> = ({
         rafId = window.requestAnimationFrame(tick);
       });
 
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
       if (recorder.state !== 'inactive') {
         recorder.stop();
       }
       await stoppedPromise;
       setProgress(95);
 
-      const outBlob = new Blob(chunks, { type: mimeType.split(';')[0] || 'video/mp4' });
-      const outFileName = `${baseName}_converted.${extension}`;
+      const resolvedOutMime = mimeType.split(';')[0] || 'video/mp4';
+      const preferMp4 = targetFormat === 'mp4_h264';
+      const outBlob = new Blob(chunks, { type: resolvedOutMime });
+      const outFileName = `${baseName}_converted.${preferMp4 && isNativeAndroid() ? 'mp4' : extension}`;
       const saved = await saveExportedVideoBlob(
         outBlob,
         outFileName,
         `${baseName} (${resolution === 'original' ? `${outW}x${outH}` : resolution})`,
         Math.round(totalDur * 1000),
-        `${outW}x${outH}`
+        `${outW}x${outH}`,
+        preferMp4
       );
       setProgress(100);
       onConverted(`Converted video saved to ${saved.displayPath}`, saved.video);

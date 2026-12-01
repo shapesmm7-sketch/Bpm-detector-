@@ -84,6 +84,7 @@ export function classifyWhatsAppWebCategory(item: PhoneFileItem): string {
   if (combined.includes('voice note') || combined.endsWith('.opus') || combined.includes('ptt')) {
     return 'voice_notes';
   }
+  if (item.category === 'audio' || combined.includes('whatsapp audio')) return 'audio';
   if (item.category === 'images') return 'images';
   if (item.category === 'videos') return 'videos';
   return 'documents';

@@ -282,6 +282,40 @@ interface AudioLibraryPluginInterface {
     artist?: string;
     album?: string;
   }>;
+  saveAudioMetadata(options: {
+    uri: string;
+    id?: string;
+    title: string;
+    displayName?: string;
+    artist?: string;
+    albumArtist?: string;
+    album?: string;
+    grouping?: string;
+    composer?: string;
+    comments?: string;
+    genre?: string;
+    year?: string;
+    trackNumber?: string;
+    trackTotal?: string;
+    discNumber?: string;
+    discTotal?: string;
+    bpm?: string;
+    partOfCompilation?: boolean;
+    artworkDataUrl?: string;
+    removeArtwork?: boolean;
+  }): Promise<{
+    saved: boolean;
+    cancelled?: boolean;
+    embeddedTagsWritten?: boolean;
+    hasEmbeddedArt?: boolean;
+    uri?: string;
+    title: string;
+    displayName: string;
+    artist?: string;
+    album?: string;
+    filePath?: string;
+    localUrl?: string;
+  }>;
   getPhoneFolders(): Promise<{
     folders: string[];
   }>;
@@ -479,6 +513,7 @@ interface AudioLibraryPluginInterface {
     title?: string;
     durationMs?: number;
     resolution?: string;
+    preferMp4?: boolean;
   }): Promise<VideoTrimResult>;
 }
 
@@ -575,7 +610,8 @@ export async function saveExportedVideoBlob(
   fileName: string,
   title: string,
   durationMs: number,
-  resolution: string
+  resolution: string,
+  preferMp4 = true
 ): Promise<{ displayPath: string; video?: VideoTrackItem }> {
   if (isNativeAndroid()) {
     const { exportId } = await AudioLibrary.beginAudioExport();
@@ -598,6 +634,7 @@ export async function saveExportedVideoBlob(
         title,
         durationMs: Math.round(durationMs),
         resolution,
+        preferMp4,
       });
       return { displayPath: result.displayPath, video: result.video };
     } catch (err) {

@@ -120,6 +120,7 @@ interface PhoneManagerPluginInterface {
   syncAllFilesIndex(options?: {
     forceRefresh?: boolean;
     categoryLimit?: number;
+    mode?: 'cached' | 'incremental' | 'full';
   }): Promise<IndexedCatalogResult>;
   getCategoryFiles(options: {
     category: IndexedFilesCategoryKey | 'all';
@@ -309,6 +310,10 @@ interface PhoneManagerPluginInterface {
   addListener(
     eventName: 'fileIndexUpdated',
     listenerFunc: (payload: StorageSummaryResult) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'appResumed',
+    listenerFunc: (payload: { granted: boolean; hasMediaRead: boolean; resumedAt: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 
